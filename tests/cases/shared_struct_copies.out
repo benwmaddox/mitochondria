@@ -1,0 +1,13 @@
+POST /set/2 -> 200 {"x":2}
+GET /a -> 200 {"v":20}
+GET /o -> 200 {"v":20}
+POST /walk/1 -> 200 {"a":3,"ay":2,"b":2,"c":3}
+GET /a -> 200 {"v":0}
+POST /walk/3 -> 200 {"a":6,"ay":8,"b":6,"c":8}
+GET /a -> 400 {"error":"index 6 out of range (fixed size 4)","line":17}
+GET /o -> 200 {"v":20}
+GET /all -> 200 {"a":6,"b":6,"c":8,"cy":16}
+POST /walk_fail/2 -> 409 {"x":0}
+GET /all -> 200 {"a":6,"b":8,"c":10,"cy":20}
+state <plain values> 192
+memory reserved=4096 committed=4096 live=192

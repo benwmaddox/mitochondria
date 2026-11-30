@@ -1,0 +1,37 @@
+// a recursive function given plain structs: one C function serves every place of the struct's shape (it is passed the place's base
+// address), a logged and an unlogged place each have their own; a store through the shared function means no place of that struct
+// keeps a proven range for the field, so `vals[world.a.x]` stays checked, while `vals[world.o.x]` (another struct) is proven in range
+--- program
+struct Pos { x: i64; y: i64; }
+struct Other { x: i64; y: i64; }
+struct World { a: Pos; b: Pos; c: Pos logged; o: Other; vals: i64[4]; }
+state world: World;
+fn walk(p: write Pos, n: i64) { if n > 0 { p.x += 1; p.y += 2; walk(p, n - 1); } }
+@post("/set/{v}")
+fn set(v: i64 in 0..3) -> Response<{ x: i64 }> { world.a.x = v; world.o.x = v; world.vals[v] = v * 10; return ok({ x: v }); }
+@post("/walk/{n}")
+fn w(n: i64 in 0..20) -> Response<{ a: i64, ay: i64, b: i64, c: i64 }> {
+    walk(world.a, n); walk(world.b, n + 1); walk(world.c, n + 2);
+    return ok({ a: world.a.x, ay: world.a.y, b: world.b.x, c: world.c.x });
+}
+// a failed request: the logged place is restored, the unlogged ones keep what was written
+@post("/walk_fail/{n}")
+fn wf(n: i64 in 0..20) -> Response<{ x: i64 }> { walk(world.b, n); walk(world.c, n); if n > 0 { return status(409, { x: 0 }); } return ok({ x: 0 }); }
+@get("/a")
+fn ga() -> Response<{ v: i64 }> { return ok({ v: world.vals[world.a.x] }); }
+@get("/o")
+fn go() -> Response<{ v: i64 }> { return ok({ v: world.vals[world.o.x] }); }
+@get("/all")
+fn all() -> Response<{ a: i64, b: i64, c: i64, cy: i64 }> { return ok({ a: world.a.x, b: world.b.x, c: world.c.x, cy: world.c.y }); }
+--- requests
+POST /set/2
+GET /a
+GET /o
+POST /walk/1
+GET /a
+POST /walk/3
+GET /a
+GET /o
+GET /all
+POST /walk_fail/2
+GET /all

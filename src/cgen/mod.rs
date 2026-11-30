@@ -653,7 +653,9 @@ impl std::ops::Add<usize> for At { type Output = At; fn add(self, d: usize) -> A
 
 /// How an argument is passed to a generated C function: a value of a kind, or an instance of a collection.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum PK { V(K), Coll(usize), Plain(usize, usize), TxtB(usize) }
+/// `Shape(struct, unlogged)`: a plain struct passed as a base address; one C function serves every place of that shape (see `shape_of`).
+/// `Plain(struct, offset)`: one whose place is built into the C function (a struct holding collections, the request struct, an instance's state).
+enum PK { V(K), Coll(usize), Plain(usize, usize), Shape(usize, bool), TxtB(usize) }
 
 /// A C function generated for a recursive or outlined function, for one combination of argument kinds. `ret` is the kind it
 /// returns: while its body is being generated, the kind being tried.

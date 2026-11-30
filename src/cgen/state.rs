@@ -373,6 +373,7 @@ impl<'p> G<'p> {
     pub(super) fn call_spec(&mut self, k: u32, vals: Vec<CV>) -> R<CV> {
         let rec = self.recursive[k as usize];
         let (mut pks, mut cargs) = (Vec::new(), Vec::new());
+        let mut reps: Vec<(usize, usize)> = Vec::new(); // a shape parameter's index, and the place it stands for in type questions (`rep`)
         for v in vals {
             match v {
                 CV::Coll(c, inst) => { pks.push(PK::Coll(c)); cargs.push(format!("(u32)({})", inst)); }
@@ -392,13 +393,24 @@ impl<'p> G<'p> {
                 CV::Item(c, e) => { pks.push(PK::V(K::Item(c))); cargs.push(e); }
                 CV::Ref(c, s, i) => { pks.push(PK::V(K::Ref(c))); cargs.push(s); cargs.push(i); }
                 CV::Null => pks.push(PK::V(K::Null)),
-                CV::Plain(sd, o) => { let n = self.prog.structs[sd].size; let Some(o) = o.konst() else { return no("a shared struct place passed on (not yet)") }; self.line(&format!("/*SCRX {} {}*/", o, n)); pks.push(PK::Plain(sd, o)) } // the callee has this place's offset built in: src/scalar.rs must keep it in memory
+                CV::Plain(sd, o) => {
+                    let n = self.prog.structs[sd].size;
+                    // the callee reads and writes the place where it is: src/scalar.rs must keep a struct local passed here in memory
+                    if let Some(f) = o.konst() { self.line(&format!("/*SCRX {} {}*/", f, n)); }
+                    match self.shape_of(sd, o) {
+                        // one C function for every place of this shape: the place goes as its base address (each access is still one
+                        // load, at the base plus an offset fixed when compiling)
+                        Some(ul) => { reps.push((pks.len(), self.rep(o))); pks.push(PK::Shape(sd, ul)); cargs.push(o.c_u64()); }
+                        // the place is built into its own C function
+                        None => { let Some(f) = o.konst() else { return no("a part of a shared struct place that cannot be shared") }; pks.push(PK::Plain(sd, f)) }
+                    }
+                } // the callee has this place's offset built in: src/scalar.rs must keep it in memory
                 _ => return no("passing a struct field or array of an item to a recursive function is not compiled yet"),
             }
         }
         let key = format!("{}{:?}", k, pks);
         let found = self.specs.borrow().iter().position(|s| s.key == key);
-        let si = match found { Some(i) => i, None => self.gen_spec(k, key, &pks)? };
+        let si = match found { Some(i) => i, None => self.gen_spec(k, key, &pks, &reps)? };
         let (name, ret, peak, kept, ret_bound) = { let sp = &self.specs.borrow()[si]; (sp.name.clone(), sp.ret, sp.peak, sp.kept, sp.ret_bound) };
         if !rec {
             // its region text on top of the caller's; what it returns stays until the caller's scope ends, as an inlined call's does
@@ -433,7 +445,7 @@ impl<'p> G<'p> {
     }
 
     /// Generate the C function for recursive function `k` with argument kinds `pks`; its result kind is its signature's.
-    pub(super) fn gen_spec(&mut self, k: u32, key: String, pks: &[PK]) -> R<usize> {
+    pub(super) fn gen_spec(&mut self, k: u32, key: String, pks: &[PK], reps: &[(usize, usize)]) -> R<usize> {
         let si = self.specs.borrow().len();
         let name = format!("fn_{}_{}", k, si);
         let mut proto = String::from("(Ctx *c, u32 dep");
@@ -447,6 +459,7 @@ impl<'p> G<'p> {
                 PK::V(K::Txt) | PK::TxtB(_) => proto += &format!(", Txt p{}", i),
                 PK::V(K::Any) => proto += &format!(", Val p{}", i),
                 PK::V(K::Null) | PK::Plain(..) => {}
+                PK::Shape(..) => proto += &format!(", u64 pb{}", i + 1),
                 PK::V(K::Coll(_)) => proto += &format!(", u32 p{}", i),
                 PK::V(K::Plain(..)) => {}
                 PK::V(K::Vec(n)) => proto += &format!(", V{} p{}", n, i),
@@ -458,7 +471,7 @@ impl<'p> G<'p> {
         let cand = match &self.api.fns[k as usize].ret { Some(t) => self.ret_kind(t, &self.api.fns[k as usize].name)?, None => K::Null };
         {
             self.specs.borrow_mut()[si].ret = cand;
-            match self.spec_body(k, pks, cand) {
+            match self.spec_body(k, pks, cand, reps) {
                 Ok((body, peak, kept, ret_bound)) => {
                     let rp = match cand { K::Null | K::Plain(..) => "", K::Int => ", i64 *ret_v", K::Flt => ", double *ret_v", K::Bool => ", int *ret_v", K::Txt => ", Txt *ret_v", K::Any => ", Val *ret_v", K::Item(_) | K::Coll(_) => ", u32 *ret_v", K::Ref(_) => ", u32 *ret_s, u32 *ret_v", K::Vec(16) => ", V16 *ret_v", K::Vec(32) => ", V32 *ret_v", K::Vec(_) => ", V64 *ret_v" };
                     let mut sp = self.specs.borrow_mut();
@@ -476,7 +489,7 @@ impl<'p> G<'p> {
 
     /// The body of a C function for `k`, assuming its result kind is `cand`; widens its own locals as endpoints do.
     /// With the body: (for an outlined function) its region text's peak, what stays after it returns, its text result's bound.
-    pub(super) fn spec_body(&mut self, k: u32, pks: &[PK], cand: K) -> Result<(String, usize, usize, Option<usize>), SpecErr> {
+    pub(super) fn spec_body(&mut self, k: u32, pks: &[PK], cand: K, reps: &[(usize, usize)]) -> Result<(String, usize, usize, Option<usize>), SpecErr> {
         let rec = self.recursive[k as usize];
         let f = &self.api.fns[k as usize];
         let (mut slot_kinds, mut ret_kinds): (Vec<((Option<u32>, u32), K)>, Vec<(u32, K)>) = (Vec::new(), Vec::new());
@@ -490,6 +503,9 @@ impl<'p> G<'p> {
             let sel = if has_collecting_loop(self.api, &f.body) { Some("hm".to_string()) } else { None };
             if sel.is_some() { g.line("u32 hm;"); g.call("c->h->sel_mark(c, &hm)"); }
             g.ret.push(Ret { dest: None, var: String::new(), label: String::new(), kind: Some(cand), func: true, sel: sel.clone(), bound: None, unbounded: rec, mark: "rmark".into(), ivs: Vec::new() });
+            // each shape parameter i is base i + 1 (`pb1`, `pb2`, ...)
+            g.bases = vec![(0, 0, false); pks.len()];
+            for &(i, rep) in reps { if let PK::Shape(sd, ul) = pks[i] { g.bases[i] = (sd, rep, ul); } }
             let mut fenv: Vec<Option<CV>> = vec![None; f.slots as usize];
             for (i, pk) in pks.iter().enumerate() {
                 fenv[i] = Some(match pk {
@@ -504,6 +520,7 @@ impl<'p> G<'p> {
                     PK::V(K::Any) => CV::Any(format!("p{}", i)),
                     PK::V(K::Null) => CV::Null,
                     PK::Plain(sd, o) => CV::Plain(*sd, At::fixed(*o)),
+                    PK::Shape(sd, _) => CV::Plain(*sd, At { base: i as u32 + 1, k: 0 }),
                     PK::V(K::Plain(sd, o)) => CV::Plain(*sd, *o),
                     PK::V(K::Coll(c)) => CV::Coll(*c, format!("p{}", i)),
                     PK::V(K::Vec(n)) => CV::Vec(*n, format!("p{}", i)),
@@ -644,6 +661,28 @@ impl<'p> G<'p> {
         let msg = format!("`{}` must be in {}..{}", field, lo, hi);
         self.line(&format!("if (UNLIKELY({x} < {} || {x} > {})) FAIL(400, {}, {});", c_i64(lo), c_i64(hi), c_lit(msg.as_bytes()), msg.len()));
         Ok(CV::Int(x))
+    }
+    /// The shape a struct `sid` at `o` is passed to a generated C function as: whether it is unlogged, when one C function can serve it
+    /// with every other place of that shape (None: its place is built into the function). A struct holding a collection or a table
+    /// (each place has its own), the request struct (the endpoint tracks what of it it touches) and an instance's state (only its
+    /// module's functions write it) keep their own function; so does a place partly logged.
+    pub(super) fn shape_of(&self, sid: usize, o: At) -> Option<bool> {
+        fn holds_coll(p: &Program, t: &Ty) -> bool {
+            match t {
+                Ty::Struct(s) => p.structs[*s].fields.iter().any(|(_, ft)| holds_coll(p, ft)),
+                Ty::Arr(e, _) => holds_coll(p, e),
+                t => t.is_coll() || matches!(t, Ty::Table(..)),
+            }
+        }
+        if holds_coll(self.prog, &Ty::Struct(sid)) { return None; }
+        if o.base != 0 { return Some(self.bases[o.base as usize - 1].2); }
+        let (off, size) = (o.k, self.prog.structs[sid].size.max(1));
+        let overlaps = |a: usize, n: usize| off < a + n && a < off + size;
+        if let Some((a, n)) = self.prog.request { if overlaps(a, n) { return None; } }
+        for m in &self.prog.instances { if let Some((a, n)) = self.prog.plain_path(&m.name) { if overlaps(a, n) { return None; } } }
+        let ul = self.unlogged_at(o);
+        if (1..size).any(|i| self.unlogged_at(At::fixed(off + i)) != ul) { return None; }
+        Some(ul)
     }
     /// The fixed offset `a` stands for when the question is about its struct's type, not the place: for a shared copy's base, the place
     /// the copy was first made for (every place of a shape has the same fields).

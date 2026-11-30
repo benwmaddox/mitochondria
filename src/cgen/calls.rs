@@ -527,9 +527,19 @@ impl<'p> G<'p> {
             // arguments as one Val array; the interpreter's builtin computes the result
             let mut names = Vec::new();
             // `token(item)`: where the item's `secret` is goes along, worked out here (the runtime never looks a field up by name)
-            let secret = match (bi, a.first()) { (B::Token, Some(CV::Item(c, _) | CV::Ref(c, _, _))) if tab(*c).is_none() => Some(self.secret_info(*c)), _ => None };
+            // and its generation, read at its offset
+            let secret = match (bi, a.first()) {
+                (B::Token, Some(v @ (CV::Item(c, e) | CV::Ref(c, _, e)))) if tab(*c).is_none() => {
+                    let k = &self.prog.colls[*c];
+                    // a null reference reads nothing (its slot's memory may not be committed); the runtime refuses it
+                    let live = match v { CV::Ref(_, s, _) => format!("{} ? ", s), _ => String::new() };
+                    let gen = if k.checked() { format!("({}LD_U32({}, {}){})", live, k.gen, e, if live.is_empty() { "" } else { " : 0" }) } else { "0".to_string() };
+                    Some((self.secret_info(*c), gen))
+                }
+                _ => None,
+            };
             for v in a { names.push(self.val(v)?); }
-            if let Some(sec) = secret { names.push(format!("(Val){{ 1, 0, 0, {}LL, 0 }}", sec)); }
+            if let Some((sec, gen)) = secret { names.push(format!("(Val){{ 1, {}, 0, {}LL, 0 }}", gen, sec)); }
             let argv = self.tmp("argv");
             if names.is_empty() { self.line(&format!("Val {}[1];", argv)); } else { self.line(&format!("Val {}[{}] = {{ {} }};", argv, names.len(), names.join(", "))); }
             let r = self.tmp("v");
@@ -557,7 +567,10 @@ impl<'p> G<'p> {
                 let Some(CV::Coll(c, inst)) = a.first() else { return no("auth(pool)") };
                 if inst != "0" { return no("auth of a nested pool"); }
                 let sec = if tab(*c).is_some() { 0 } else { self.secret_info(*c) };
-                let t = self.tmp("i"); self.line(&format!("u32 {};", t)); self.call(&format!("c->h->auth(c, {}, {}LL, &{})", c, sec, t));
+                // the X-Session token, as a session input reads it: parsed by the runtime, the item checked here (see `input_call`)
+                let v = self.tmp("in"); self.line(&format!("Val {};", v));
+                self.input_call(&v, 3, "X-Session", 5, *c as i64, sec, *c)?;
+                let t = self.tmp("i"); self.line(&format!("u32 {} = {}.b;", t, v));
                 CV::Item(*c, t)
             }
             B::Min | B::Max => {

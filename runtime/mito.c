@@ -1033,6 +1033,24 @@ static int h_auth(Ctx *c, u32 cid, i64 sec, u32 *out) {
 }
 /* The item of pool `cid` a session token names (slot.generation.secret, the secret in hex; shard first in a system), checked live and
    against its `secret`: 0, or -1 with the error (401 malformed or ended, 403 wrong secret). */
+/* A session token's numbers (slot.generation.secret, the secret in hex; shard first in a system, which must be this worker): 1, or 0
+   when it is not one. Only parsing: the generated code checks the item at offsets the compiler knows (kinds 10 and 11 of h_input). */
+static int token_numbers(Mito *m, const u8 *v, u64 n, u64 *slot, u64 *gen, u64 *sec) {
+    const u8 *part[4]; u64 plen[4]; int np = 0, want = m->insys ? 4 : 3; u64 st = 0, w;
+    for (u64 i = 0; i <= n && np < want; i++) if (i == n || v[i] == '.') { part[np] = v + st; plen[np] = i - st; np++; st = i + 1; }
+    if (m->insys) {
+        if (np < 1 || !parse_u64_radix(part[0], plen[0], 10, &w) || w != m->me_index) return 0;
+        for (int k = 0; k < 3; k++) { part[k] = part[k + 1]; plen[k] = plen[k + 1]; }
+        np--;
+    }
+    return np >= 3 && parse_u64_radix(part[0], plen[0], 10, slot) && parse_u64_radix(part[1], plen[1], 10, gen) && *gen <= 0xFFFFFFFFULL && parse_u64_radix(part[2], plen[2], 16, sec);
+}
+/* A parsed item id for the generated code to check: tag 1, `i` the id as stored ((generation << 32) | (slot + 1)), `a`.`b` a token's
+   secret (high, low 32 bits); null when the slot cannot be one (the check then fails and the full path says why). */
+static int id_parsed(u64 slot, u64 gen, u64 sec, Val *out) {
+    if (slot >= 0xFFFFFFFFULL) { *out = v_null(); return 0; }
+    Val v = { 1, (u32)(sec >> 32), (u32)sec, (i64)((gen << 32) | (slot + 1)), 0 }; *out = v; return 0;
+}
 static int auth_token(Mito *m, u32 cid, i64 secat, const u8 *v, u64 n, u32 *out) {
     const u8 *part[4]; u64 plen[4]; int np = 0, want = m->insys ? 4 : 3; u64 st = 0;
     for (u64 i = 0; i <= n && np < want; i++) if (i == n || v[i] == '.') { part[np] = v + st; plen[np] = i - st; np++; st = i + 1; }
@@ -1126,6 +1144,11 @@ static int h_input(Ctx *c, int src, const char *name, u32 nn, int kind, i64 lo, 
     Mito *m = M_(c);
     *out = v_null();
     if (kind == 5) { u32 idx; if (h_auth(c, (u32)lo, hi, &idx)) return -1; *out = v_item((u32)lo, idx); return 0; } /* hi: where the secret is */
+    if (kind == 10) { /* the X-Session token's numbers only (null when absent or not a token): the generated code checks the item, and runs kind 5 for the error */
+        const u8 *v; u64 n, slot, gen, sec;
+        if (!header(m, (const u8 *)"x-session", 9, &v, &n) || !token_numbers(m, v, n, &slot, &gen, &sec)) return 0;
+        return id_parsed(slot, gen, sec, out);
+    }
     Val v = v_null(); const u8 *tp = 0; u64 tn = 0; int text = 1;
     if (src == 0) {
         text = 0;
@@ -1144,6 +1167,7 @@ static int h_input(Ctx *c, int src, const char *name, u32 nn, int kind, i64 lo, 
     } else if (src == 5) {
         const u8 *cv; u64 cn;
         if (!cookie(m, (const u8 *)name, nn, &cv, &cn)) return 0;
+        if (kind == 11) { u64 slot, gen, sec; if (!token_numbers(m, cv, cn, &slot, &gen, &sec)) { Val bad = { 1, 0, 0, 0, 0 }; *out = bad; return 0; } return id_parsed(slot, gen, sec, out); } /* as kind 10, from a cookie (id 0: present but not a token) */
         if (kind == 8) { /* an item named by a session token in a cookie: null when it names none (malformed, ended, wrong secret) */
             u32 idx;
 #ifdef MITO_USES_SQLITE
@@ -1187,8 +1211,9 @@ static int h_input(Ctx *c, int src, const char *name, u32 nn, int kind, i64 lo, 
             if (kind == 7) { const u8 *p = t_ptr(m, t); for (u32 i = 0; i < t.len; i++) if (p[i] > 127) { in_bad(m, 400, name, nn, ": ascii only, byte "); a_u64(&m->emsg, p[i]); a_str(&m->emsg, " at "); a_u64(&m->emsg, i); return -1; } }
             *out = v_str(t); return 0;
         }
-        case 6: {
-            /* an id: "slot" (a pool without generations), or "slot.generation" (a checked pool) */
+        case 6: case 9: {
+            /* an id: "slot" (a pool without generations), or "slot.generation" (a checked pool). Kind 9 only parses it (hi: the pool is
+               checked) and the generated code checks the item at offsets the compiler knows, running kind 6 for the error */
             if (!text) { if (v.tag == 4) { tp = t_ptr(m, (T){ v.a, v.b }); tn = v.b; } else if (v.tag == 1 && v.i >= 0) { char d[24]; int dn = 0; u64 x = (u64)v.i; do { d[dn++] = (char)('0' + x % 10); x /= 10; } while (x); T t; u32 st = m->text.len; while (dn) { char ch = d[--dn]; if (!a_put(&m->text, &ch, 1)) return text_full(m); } t = t_since(m, st); tp = t_ptr(m, t); tn = t.len; } else return in_bad(m, 400, name, nn, ": expected an id"); }
 #ifdef MITO_USES_SQLITE
             /* a table's row: its id (row ids are never reused), and the row must be there */
@@ -1201,9 +1226,11 @@ static int h_input(Ctx *c, int src, const char *name, u32 nn, int kind, i64 lo, 
             }
 #endif
             const MitoColl *k = coll(&m->mem, (u32)lo);
+            int checked = kind == 9 ? hi != 0 : k->checked;
             u64 dot = tn; for (u64 i = 0; i < tn; i++) if (tp[i] == '.') { dot = i; break; }
             u64 slot, gen = 0;
-            if (!parse_u64_radix(tp, dot, 10, &slot) || (k->checked ? (dot == tn || !parse_u64_radix(tp + dot + 1, tn - dot - 1, 10, &gen) || gen > 0xFFFFFFFFULL) : dot != tn)) return in_bad(m, 404, name, nn, k->checked ? ": expected an id slot.generation" : ": expected an id");
+            if (!parse_u64_radix(tp, dot, 10, &slot) || (checked ? (dot == tn || !parse_u64_radix(tp + dot + 1, tn - dot - 1, 10, &gen) || gen > 0xFFFFFFFFULL) : dot != tn)) return in_bad(m, 404, name, nn, k->checked ? ": expected an id slot.generation" : ": expected an id");
+            if (kind == 9) return id_parsed(slot, gen, 0, out);
             u64 idx;
             if (!deref_quiet(m, (u32)lo, slot, (u32)gen, &idx)) { in_bad(m, 404, name, nn, ": no "); a_put(&m->emsg, tp, tn); a_str(&m->emsg, " in "); a_str(&m->emsg, k->name); return -1; }
             *out = v_item((u32)lo, (u32)idx); return 0;
@@ -2351,12 +2378,12 @@ static int h_builtin(Ctx *c, int code, const Val *a, u32 n, Val *out) {
                 *out = v_str(t_since(m, start)); return 0;
             }
 #endif
-            /* the compiler gives where the secret is as a second argument (see secret_of) */
+            /* the compiler gives where the secret is (see secret_of) and the item's generation as a second argument */
             Val sec = { 1, 0, 0, 0, 0 };
             if (secret_of(m, n > 1 ? a[1].i : 0, a0.b, "token", &sec.i)) return -1;
             u32 start = m->text.len;
             if (m->insys && !(a_u64(&m->text, m->me_index) && a_put(&m->text, ".", 1))) return text_full(m); /* the shard first, in a system */
-            if (!(a_u64(&m->text, a0.b) && a_put(&m->text, ".", 1) && a_u64(&m->text, gen_of(&m->mem, a0.a, a0.b)) && a_put(&m->text, ".", 1) && a_hex(&m->text, (u64)sec.i))) return text_full(m);
+            if (!(a_u64(&m->text, a0.b) && a_put(&m->text, ".", 1) && a_u64(&m->text, n > 1 ? a[1].a : gen_of(&m->mem, a0.a, a0.b)) && a_put(&m->text, ".", 1) && a_hex(&m->text, (u64)sec.i))) return text_full(m);
             *out = v_str(t_since(m, start)); return 0; }
         case 11: { /* stat */ if (arg_txt(m, a, n, 0, &k)) return -1;
             const u8 *s = t_ptr(m, k); u64 v;

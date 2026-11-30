@@ -28,7 +28,7 @@ impl<'p> G<'p> {
             };
             let v = self.tmp("in");
             self.line(&format!("Val {};", v));
-            self.call(&format!("c->h->input(c, {}, {}, {}, {}, {}, {}, &{})", src, c_lit(name.as_bytes()), name.len(), kind, i64_lit(lo), i64_lit(hi), v));
+            self.input_call(&v, src, &name, kind, lo, hi, pool)?;
             // absent: the default, null when optional, else 400
             match (&inp.default, inp.optional) {
                 (Some(d), _) => { let dv = self.expr(d, env, None)?; let dv = self.val(dv)?; self.line(&format!("if ({}.tag == 0) {} = {};", v, v, dv)); }
@@ -71,6 +71,35 @@ impl<'p> G<'p> {
                 InTy::Item(..) => { let x = self.tmp("i"); self.line(&format!("u32 {} = {}.b;", x, v)); CV::Item(pool, x) }
             };
             env[k] = Some(cv);
+        }
+        Ok(())
+    }
+    /// The input call filling Val `v` (see `inputs`). An item of a pool named by the request (an id, or a session token): the runtime
+    /// only parses the numbers (kinds 9, 10, 11), and the item is checked here at offsets fixed when compiling; when that check fails,
+    /// the full input (kinds 6, 5, 8) runs and gives what it always gave (the error, or null).
+    pub(super) fn input_call(&mut self, v: &str, src: i32, name: &str, kind: i32, lo: i64, hi: i64, pool: usize) -> R<()> {
+        let parsed = match kind { 6 | 5 | 8 if tab(pool).is_none() && !self.prog.colls[pool].is_list() => Some(match kind { 6 => 9, 5 => 10, _ => 11 }), _ => None };
+        if let Some(pk) = parsed {
+            let phi = if pk == 9 { self.prog.colls[pool].checked() as i64 } else { 0 };
+            self.call(&format!("c->h->input(c, {}, {}, {}, {}, {}, {}, &{})", src, c_lit(name.as_bytes()), name.len(), pk, i64_lit(lo), i64_lit(phi), v));
+            let CV::Ref(_, s, i) = self.id_value(pool, format!("{}.tag ? {}.i : 0", v, v)) else { unreachable!() };
+            if pk != 9 {
+                // a session token also names the item's secret: compared with the `secret` field where it is
+                let sec = format!("(((u64){}.a << 32) | (u64){}.b)", v, v);
+                match self.prog.colls[pool].cols.iter().find(|x| x.path == "secret").map(|x| (x.off, x.kind.clone())) {
+                    Some((off, CKind::Scalar(sc))) if (1..=8).contains(&plain_code(&Ty::Scalar(sc)).map_or(0, |x| x.0)) => {
+                        let CV::Int(real) = self.load(&off.to_string(), &i, sc)? else { unreachable!() };
+                        self.line(&format!("if ({s} && (u64)({real}) != {sec}) {s} = 0;"));
+                    }
+                    _ => self.line(&format!("{} = 0;", s)),
+                }
+            }
+            self.line(&format!("if ({s}) {{ {v}.tag = 5; {v}.a = {}; {v}.b = {i}; }}", pool));
+            self.open("else {");
+            self.call(&format!("c->h->input(c, {}, {}, {}, {}, {}, {}, &{})", src, c_lit(name.as_bytes()), name.len(), kind, i64_lit(lo), i64_lit(hi), v));
+            self.close("}");
+        } else {
+            self.call(&format!("c->h->input(c, {}, {}, {}, {}, {}, {}, &{})", src, c_lit(name.as_bytes()), name.len(), kind, i64_lit(lo), i64_lit(hi), v));
         }
         Ok(())
     }

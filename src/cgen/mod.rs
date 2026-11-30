@@ -1633,7 +1633,7 @@ fn generate_once(prog: &Program, api: &Api, source: Option<(&str, &str)>, linkag
             let (widen, body, at, errs) = (g.widen, std::mem::take(&mut g.body), g.at, std::mem::take(&mut g.errs));
             read_only = !g.wrote_state.get() && !g.uses_spec; // a call of a recursive or outlined function is compiled apart: not known to be read-only
             // the safety net: whatever the statements looked like, code that saves to the undo log, writes a table or frees an item is not read-only
-            if read_only && ["SAVE_(", "->tinsert(", "->tset(", "->tadd(", "->tdel(", "->tclear(", "->free_(", "->free_val(", "->alloc(", "->clear_coll(", "->store(", "->store_elem(", "->store_field(", "MOVE_(", "COPY_("].iter().any(|t| body.contains(t)) { read_only = false; }
+            if read_only && ["SAVE_(", "->tinsert(", "->tset(", "->tadd(", "->tdel(", "->tclear(", "->free_(", "->free_val(", "->alloc(", "->clear_coll(", "->store(", "->store_txt(", "->store_elem(", "MOVE_(", "COPY_("].iter().any(|t| body.contains(t)) { read_only = false; }
             lets = (g.region_lets.len() as u32, g.region_peak, std::mem::take(&mut g.region_unbounded));
             touched = if g.uses_spec { None } else { let mut t = std::mem::take(&mut g.rq_touched); t.sort(); let mut m: Vec<(usize, usize)> = Vec::new(); for r in t { match m.last_mut() { Some(l) if r.0 <= l.1 => l.1 = l.1.max(r.1), _ => m.push(r) } } Some(m) };
             drop(g);

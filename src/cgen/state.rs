@@ -23,7 +23,8 @@ impl<'p> G<'p> {
                 InTy::Str(a, b, ascii) => (if *ascii { 7 } else { 4 }, *a, *b, 0),
                 // an enum is read as text (up to 256 bytes: a longer one is no name of a value anyway) and matched below
                 InTy::Enum(_) => (4, 0, 256, 0),
-                InTy::Item(t, p) => { let c = self.item_pool(&inp.name, t, p.as_deref())?; (match inp.src { Src::Header(_) => 5, Src::Cookie(_) => 8, _ => 6 }, c as i64, 0, c) }
+                // a session item (header or cookie): `hi` says where its `secret` is (see `secret_info`)
+                InTy::Item(t, p) => { let c = self.item_pool(&inp.name, t, p.as_deref())?; let k = match inp.src { Src::Header(_) => 5, Src::Cookie(_) => 8, _ => 6 }; (k, c as i64, if k == 6 || tab(c).is_some() { 0 } else { self.secret_info(c) }, c) }
             };
             let v = self.tmp("in");
             self.line(&format!("Val {};", v));

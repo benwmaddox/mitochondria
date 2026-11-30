@@ -719,19 +719,6 @@ static int in_request(u64 a, u64 n) { return (mito_prog.req_size && a >= mito_pr
 #define RD_ANY(m) do { if (UNLIKELY((m)->reader)) return rd_writes(m); } while (0)
 #define RD_AT(m, a, n) do { if (UNLIKELY((m)->reader) && !in_request((a), (n))) return rd_writes(m); } while (0)
 
-/* ---- columns ---- */
-static i64 col_by_path(Mito *m, u32 c, const u8 *p, u64 n) { const MitoColl *k = coll(&m->mem, c); for (u32 i = 0; i < k->ncols; i++) if (k->cols[i].kind != 3 && c_eq(k->cols[i].path, p, n)) return i; return -1; }
-/* Is `p` the path of a struct-valued field (some column or nested collection is below it)? */
-static int is_prefix(Mito *m, u32 c, const u8 *p, u64 n) {
-    const MitoColl *k = coll(&m->mem, c);
-    for (u32 i = 0; i < k->ncols + k->nkids; i++) {
-        const char *q = i < k->ncols ? k->cols[i].path : k->kids[i - k->ncols].path;
-        u64 j = 0; while (j < n && q[j] && (u8)q[j] == p[j]) j++;
-        if (j == n && q[n] == '.') return 1;
-    }
-    return 0;
-}
-static i64 child_by_path(Mito *m, u32 c, const u8 *p, u64 n) { const MitoColl *k = coll(&m->mem, c); for (u32 i = 0; i < k->nkids; i++) if (c_eq(k->kids[i].path, p, n)) return k->kids[i].coll; return -1; }
 static u64 caddr(Mito *m, u32 c, u64 idx, u32 ci) { const MitoCol *k = &coll(&m->mem, c)->cols[ci]; return k->off + idx * k->size; }
 static u32 scalar_size(u32 s) { return s == 1 || s == 5 || s == 11 ? 1 : s == 2 || s == 6 ? 2 : s == 3 || s == 7 || s == 9 ? 4 : 8; }
 static const char *scalar_name(u32 s) { const char *n[] = { "", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool" }; return n[s]; }
@@ -796,11 +783,6 @@ static int store_col(Mito *m, u32 c, u64 idx, u32 ci, i64 j, const Val *v) {
     return bad_type(m);
 }
 HOT_END
-/* Copy a string column into the text area. */
-static int col_txt(Mito *m, u32 c, u64 idx, u32 ci, T *out) {
-    u64 a = caddr(m, c, idx, ci); u32 n = (u32)rd(&m->mem, a, 4);
-    return t_push(m, m->mem.base + caddr(m, c, idx, ci + 1), n, out);
-}
 
 /* ---- values as text and JSON ---- */
 static int show(Mito *m, const Val *v) { /* append a value's text to the text area */
@@ -1029,24 +1011,29 @@ static int parse_form(Mito *m, const u8 *s, u64 n) {
 /* ---------------------------------------------------------------- the helpers generated code calls */
 static int h_out(Ctx *c, const char *p, u32 n) { Mito *m = M_(c); return a_put(&m->out, p, n) ? 0 : resp_full(m); }
 static int h_json_i64(Ctx *c, i64 v) { Mito *m = M_(c); return a_i64(&m->out, v) ? 0 : resp_full(m); }
-static int h_json_col(Ctx *c, u32 cid, u32 idx, u32 ci) {
-    Mito *m = M_(c); u64 a = caddr(m, cid, idx, ci); u32 n = (u32)rd(&m->mem, a, 4);
-    return a_json_str(&m->out, m->mem.base + caddr(m, cid, idx, ci + 1), n) ? 0 : resp_full(m);
-}
 static int h_json_txt(Ctx *c, const Txt *t) { Mito *m = M_(c); return a_json_str(&m->out, m->text.p + t->off, t->len) ? 0 : resp_full(m); }
 static int h_json_val(Ctx *c, const Val *v) { return json_val(M_(c), v); }
 static int h_json_f64(Ctx *c, double f) { Mito *m = M_(c); return a_json_float(&m->out, f) ? 0 : resp_full(m); }
-/* The session item named by the request's X-Session token (slot.generation.secret in hex), checked against pool `cid`. */
-static int auth_token(Mito *m, u32 cid, const u8 *v, u64 n, u32 *out);
-static int h_auth(Ctx *c, u32 cid, u32 *out) {
+/* An item's `secret` as the compiler found it: `sec` is (the column's offset << 8) | its scalar code (1..8 an integer), 0 when the
+   pool has no `secret` field and 99 when it is not an integer. The value of item `idx`, or -1 with the error (`what` names the use). */
+static int secret_of(Mito *m, i64 sec, u64 idx, const char *what, i64 *out) {
+    u32 code = (u32)(sec & 255); u64 off = (u64)sec >> 8;
+    if (code == 0) { err(m, E_FAIL, 500); a_str(&m->emsg, what); a_str(&m->emsg, " needs a `secret` field"); return -1; }
+    if (code > 8) return fail(m, 500, "`secret` must be an integer");
+    Val v = scalar_val(m, off + idx * scalar_size(code), code); *out = v.i; return 0;
+}
+/* The session item named by the request's X-Session token (slot.generation.secret in hex), checked against pool `cid`, its secret
+   where `sec` says (see secret_of). */
+static int auth_token(Mito *m, u32 cid, i64 sec, const u8 *v, u64 n, u32 *out);
+static int h_auth(Ctx *c, u32 cid, i64 sec, u32 *out) {
     Mito *m = M_(c);
     const u8 *v; u64 n;
     if (!header(m, (const u8 *)"x-session", 9, &v, &n)) return fail(m, 401, "missing X-Session header");
-    return auth_token(m, cid, v, n, out);
+    return auth_token(m, cid, sec, v, n, out);
 }
 /* The item of pool `cid` a session token names (slot.generation.secret, the secret in hex; shard first in a system), checked live and
    against its `secret`: 0, or -1 with the error (401 malformed or ended, 403 wrong secret). */
-static int auth_token(Mito *m, u32 cid, const u8 *v, u64 n, u32 *out) {
+static int auth_token(Mito *m, u32 cid, i64 secat, const u8 *v, u64 n, u32 *out) {
     const u8 *part[4]; u64 plen[4]; int np = 0, want = m->insys ? 4 : 3; u64 st = 0;
     for (u64 i = 0; i <= n && np < want; i++) if (i == n || v[i] == '.') { part[np] = v + st; plen[np] = i - st; np++; st = i + 1; }
     u64 slot, gen, sec, w;
@@ -1058,12 +1045,9 @@ static int auth_token(Mito *m, u32 cid, const u8 *v, u64 n, u32 *out) {
     if (np < 3 || !parse_u64_radix(part[0], plen[0], 10, &slot) || !parse_u64_radix(part[1], plen[1], 10, &gen) || gen > 0xFFFFFFFFULL || !parse_u64_radix(part[2], plen[2], 16, &sec)) return fail(m, 401, "malformed session token");
     u64 idx;
     if (!deref_quiet(m, cid, slot, (u32)gen, &idx)) return fail(m, 401, "session ended");
-    i64 ci = col_by_path(m, cid, (const u8 *)"secret", 6);
-    if (ci < 0) return fail(m, 500, "auth needs a `secret` field");
-    Val real = { 0 }; const MitoCol *col = &coll(&m->mem, cid)->cols[ci];
-    if (col->kind == 0) real = scalar_val(m, caddr(m, cid, idx, (u32)ci), col->scalar);
-    if (real.tag != 1) return fail(m, 500, "`secret` must be an integer");
-    if ((u64)real.i != sec) return fail(m, 403, "bad session secret");
+    i64 real;
+    if (secret_of(m, secat, idx, "auth", &real)) return -1;
+    if ((u64)real != sec) return fail(m, 403, "bad session secret");
     *out = (u32)idx; return 0;
 }
 /* The value of cookie `name` in the request's Cookie header ("a=1; b=2"; a value in double quotes without them); the first if repeated. */
@@ -1141,7 +1125,7 @@ static int h_texists(Ctx *c, u32 t, u32 rowid, u32 *out);
 static int h_input(Ctx *c, int src, const char *name, u32 nn, int kind, i64 lo, i64 hi, Val *out) {
     Mito *m = M_(c);
     *out = v_null();
-    if (kind == 5) { u32 idx; if (h_auth(c, (u32)lo, &idx)) return -1; *out = v_item((u32)lo, idx); return 0; }
+    if (kind == 5) { u32 idx; if (h_auth(c, (u32)lo, hi, &idx)) return -1; *out = v_item((u32)lo, idx); return 0; } /* hi: where the secret is */
     Val v = v_null(); const u8 *tp = 0; u64 tn = 0; int text = 1;
     if (src == 0) {
         text = 0;
@@ -1165,7 +1149,7 @@ static int h_input(Ctx *c, int src, const char *name, u32 nn, int kind, i64 lo, 
 #ifdef MITO_USES_SQLITE
             if ((u32)lo >= MITO_TBASE) { if (t_token_row(m, (u32)lo - MITO_TBASE, cv, cn, &idx)) *out = v_item((u32)lo, idx); return 0; }
 #endif
-            if (auth_token(m, (u32)lo, cv, cn, &idx)) { m->ekind = E_NONE; m->emsg.len = 0; return 0; }
+            if (auth_token(m, (u32)lo, hi, cv, cn, &idx)) { m->ekind = E_NONE; m->emsg.len = 0; return 0; }
             *out = v_item((u32)lo, idx); return 0;
         }
         tp = cv; tn = cn;
@@ -1261,13 +1245,10 @@ HOT_END
 static int h_lit(Ctx *c, const char *p, u32 n, Txt *out) { Mito *m = M_(c); T t; if (t_push(m, p, n, &t)) return -1; out->off = t.off; out->len = t.len; out->present = 1; return 0; }
 static int h_fail(Ctx *c, int code, const char *p, u32 n) { Mito *m = M_(c); err(m, E_FAIL, code); a_put(&m->emsg, p, n); return -1; }
 static int h_dead(Ctx *c) { return err(M_(c), E_DEAD, 404); }
-static int h_col_txt(Ctx *c, u32 cid, u32 idx, u32 ci, Txt *out) { Mito *m = M_(c); T t; if (col_txt(m, cid, idx, ci, &t)) return -1; out->off = t.off; out->len = t.len; out->present = 1; return 0; }
 static int h_plain_txt(Ctx *c, u64 off, Txt *out) { Mito *m = M_(c); T t; if (t_push(m, m->mem.base + off + 4, rd(&m->mem, off, 4), &t)) return -1; out->off = t.off; out->len = t.len; out->present = 1; return 0; }
 
 static int num(const Val *v, double *f) { if (v->tag == 1) { *f = (double)v->i; return 1; } if (v->tag == 2) { *f = v->f; return 1; } return 0; }
 static int bytes_cmp(const u8 *a, u64 an, const u8 *b, u64 bn) { u64 n = an < bn ? an : bn; for (u64 i = 0; i < n; i++) if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1; return an < bn ? -1 : an > bn ? 1 : 0; }
-/* A string column's bytes where they are (its length column, then its bytes). */
-static void col_view(Mito *m, u32 cid, u64 idx, u32 ci, const u8 **p, u32 *n) { *n = (u32)rd(&m->mem, caddr(m, cid, idx, ci), 4); *p = m->mem.base + caddr(m, cid, idx, ci + 1); }
 static int cmp_res(int op, int c) { switch (op) { case 0: return c == 0; case 1: return c != 0; case 2: return c < 0; case 3: return c <= 0; case 4: return c > 0; default: return c >= 0; } }
 /* A string column against a literal, or against another column, compared where they are (op in OPS order). */
 /* How many of the first n elements of an integer array (kind code 1..8, at byte offset base) are below target (at most it when
@@ -1304,19 +1285,11 @@ static inline int h_count_below(Ctx *c, u64 base, u32 code, i64 n, i64 target, i
     }
     *out = r; return 0;
 }
-static int h_str_cmp_lit(Ctx *c, int op, u32 cid, u32 idx, u32 ci, u32 off, u32 len, int *out) {
-    Mito *m = M_(c); const u8 *p; u32 n; col_view(m, cid, idx, ci, &p, &n);
-    *out = cmp_res(op, bytes_cmp(p, n, t_ptr(m, (T){ off, len }), len)); return 0;
-}
 /* Two texts compared where they are: each n bytes at an offset in state (k 0) or in the text area (k 1, a literal). */
 static int h_str_cmp_at(Ctx *c, int op, int ak, u64 aoff, u32 an, int bk, u64 boff, u32 bn, int *out) {
     Mito *m = M_(c);
     const u8 *p = ak ? m->text.p + aoff : m->mem.base + aoff, *q = bk ? m->text.p + boff : m->mem.base + boff;
     *out = cmp_res(op, bytes_cmp(p, an, q, bn)); return 0;
-}
-static int h_str_cmp_col(Ctx *c, int op, u32 ca, u32 ia, u32 cia, u32 cb, u32 ib, u32 cib, int *out) {
-    Mito *m = M_(c); const u8 *p, *q; u32 n, k; col_view(m, ca, ia, cia, &p, &n); col_view(m, cb, ib, cib, &q, &k);
-    *out = cmp_res(op, bytes_cmp(p, n, q, k)); return 0;
 }
 /* An operator (OPS order: == != < <= > >= + - * / %) on values of run-time kind, as the interpreter's binop. */
 static int h_binop(Ctx *c, int op, const Val *l, const Val *r, Val *out) {
@@ -1438,6 +1411,17 @@ static int h_move_elems(Ctx *c, u64 base, u32 esize, i64 from, i64 to, i64 count
 }
 HOT_BEGIN
 static int h_store(Ctx *c, u32 cid, u32 idx, u32 ci, const Val *v) { RD_ANY(M_(c)); return store_col(M_(c), cid, idx, ci, -1, v); }
+/* A value stored in an item's string column: its length at `len_at`, its bytes at `bytes_at`, `cap` of them (worked out by the
+   compiler), ascii text when `ascii`; refused as store_col refuses it. */
+static int h_store_txt(Ctx *c, u64 len_at, u64 bytes_at, u64 cap, int ascii, const Val *v) { RD_ANY(M_(c));
+    Mito *m = M_(c);
+    if (v->tag == 4) {
+        if (ascii && not_ascii(m, t_ptr(m, (T){ v->a, v->b }), v->b)) return -1;
+        return store_bytes_at(m, len_at, bytes_at, cap, t_ptr(m, (T){ v->a, v->b }), v->b);
+    }
+    if (v->tag != 1 && v->tag != 2 && v->tag != 3) return fail(m, 500, "cannot store this value in state");
+    err(m, E_BAD, 400); a_str(&m->emsg, "expected a string"); return -1;
+}
 static int h_store_elem(Ctx *c, u32 cid, u32 idx, u32 ci, i64 k, const Val *v) { RD_ANY(M_(c)); return store_col(M_(c), cid, idx, ci, k, v); }
 /* A plain value at `off`: code 1..11 a scalar, 20 a string<cap>, 30 a reference to top-level pool `cap`. */
 static int h_store_plain(Ctx *c, u64 off, u32 code, u32 cap, const Val *v) { RD_AT(M_(c), off, 4);
@@ -1507,32 +1491,6 @@ static int h_elem(Ctx *c, i64 k, u32 n) {
     return 0;
 }
 HOT_END
-/* Field `name` of an item held as a value (only top-level struct fields of items reach here at run time). */
-static int h_field_val(Ctx *c, const Val *base, const char *p, u32 n, Val *out) {
-    Mito *m = M_(c);
-    if (base->tag == 0) return err(m, E_DEAD, 404);
-    if (base->tag != 5) { err(m, E_FAIL, 500); a_str(&m->emsg, "`."); a_put(&m->emsg, p, n); a_str(&m->emsg, "` needs an item or a state struct"); return -1; }
-    u32 cid = base->a, idx = base->b;
-    i64 ci = col_by_path(m, cid, (const u8 *)p, n);
-    if (ci < 0) {
-        if (child_by_path(m, cid, (const u8 *)p, n) >= 0 || is_prefix(m, cid, (const u8 *)p, n)) return fail(m, 500, "a collection, struct or array field of an item held as a value cannot be read here; name the item's collection");
-        err(m, E_BAD, 400); a_str(&m->emsg, "no field `"); a_put(&m->emsg, p, n); a_str(&m->emsg, "`"); return -1;
-    }
-    const MitoCol *col = &coll(&m->mem, cid)->cols[ci];
-    if (col->kind == 1) return fail(m, 500, "a collection, struct or array field of an item held as a value cannot be read here; name the item's collection");
-    if (col->kind == 2) { T t; if (col_txt(m, cid, idx, (u32)ci, &t)) return -1; *out = v_str(t); return 0; }
-    *out = scalar_val(m, caddr(m, cid, idx, (u32)ci), col->scalar); return 0;
-}
-static int h_store_field(Ctx *c, const Val *base, const char *p, u32 n, const Val *v) { RD_ANY(M_(c));
-    Mito *m = M_(c);
-    if (base->tag != 5) return fail(m, 500, "assignment target is not an item or a state struct");
-    i64 ci = col_by_path(m, base->a, (const u8 *)p, n);
-    if (ci < 0 && (is_prefix(m, base->a, (const u8 *)p, n) || child_by_path(m, base->a, (const u8 *)p, n) >= 0)) { /* a struct or collection: the interpreter's store refuses it */
-        err(m, E_BAD, 400); a_str(&m->emsg, v->tag == 4 ? "wrong type for this field" : "not a value"); return -1;
-    }
-    if (ci < 0) { err(m, E_BAD, 400); a_str(&m->emsg, "no field `"); a_put(&m->emsg, p, n); a_str(&m->emsg, "`"); return -1; }
-    return store_col(m, base->a, base->b, (u32)ci, -1, v);
-}
 static int h_was_dead(Ctx *c) { Mito *m = M_(c); if (m->ekind == E_DEAD || m->ekind == E_NOTLIVE || m->ekind == E_STALE) { m->ekind = E_NONE; return 1; } return 0; }
 
 /* ---- loops that collect their items first ---- */
@@ -2393,11 +2351,9 @@ static int h_builtin(Ctx *c, int code, const Val *a, u32 n, Val *out) {
                 *out = v_str(t_since(m, start)); return 0;
             }
 #endif
-            i64 ci = col_by_path(m, a0.a, (const u8 *)"secret", 6);
-            if (ci < 0) return fail(m, 500, "token needs a `secret` field");
-            const MitoCol *col = &coll(&m->mem, a0.a)->cols[ci];
-            Val sec = col->kind == 0 ? scalar_val(m, caddr(m, a0.a, a0.b, (u32)ci), col->scalar) : v_null();
-            if (sec.tag != 1) return fail(m, 500, "`secret` must be an integer");
+            /* the compiler gives where the secret is as a second argument (see secret_of) */
+            Val sec = { 1, 0, 0, 0, 0 };
+            if (secret_of(m, n > 1 ? a[1].i : 0, a0.b, "token", &sec.i)) return -1;
             u32 start = m->text.len;
             if (m->insys && !(a_u64(&m->text, m->me_index) && a_put(&m->text, ".", 1))) return text_full(m); /* the shard first, in a system */
             if (!(a_u64(&m->text, a0.b) && a_put(&m->text, ".", 1) && a_u64(&m->text, gen_of(&m->mem, a0.a, a0.b)) && a_put(&m->text, ".", 1) && a_hex(&m->text, (u64)sec.i))) return text_full(m);
@@ -2505,14 +2461,12 @@ static int h_json_field(Ctx *c, const Txt *j, const char *name, u32 nn, Txt *out
     return 0;
 }
 
-/* Append a value, formatted as `+` would, to a string field in place: kind bit 0 clear: a plain string (a: its offset, b: its
-   capacity); set: an item's string column (a: collection, b: item, cc: its length column). Bit 1: empty it first (an assignment
-   written as pieces). Only the appended bytes and the length are written (and saved to the undo log). */
-static int h_str_app(Ctx *c, int kind, u64 a, u64 b, u32 cc, const Val *v) { if (kind & 1) RD_ANY(M_(c)); else RD_AT(M_(c), a, 4 + b);
+/* Append a value, formatted as `+` would, to a string field in place: its length (u32) at `len_at`, its bytes at `bytes_at`, `cap`
+   of them (all three worked out by the compiler). kind bit 0: an item's string column (a reader may not write it), clear: a plain
+   string; bit 1: empty it first (an assignment written as pieces); bit 2: ascii. Only the appended bytes and the length are
+   written (and saved to the undo log). */
+static int h_str_app(Ctx *c, int kind, u64 len_at, u64 bytes_at, u64 cap, const Val *v) { if (kind & 1) RD_ANY(M_(c)); else RD_AT(M_(c), len_at, 4 + cap);
     Mito *m = M_(c);
-    u64 len_at, bytes_at, cap;
-    if (kind & 1) { const MitoColl *k = coll(&m->mem, (u32)a); len_at = caddr(m, (u32)a, b, cc); bytes_at = caddr(m, (u32)a, b, cc + 1); cap = k->cols[cc + 1].n; }
-    else { len_at = a; bytes_at = a + 4; cap = b; }
     u64 cur = (kind & 2) ? 0 : rd(&m->mem, len_at, 4);
     const u8 *p; u64 n; u32 mark = m->text.len;
     if (v->tag == 4) { p = t_ptr(m, (T){ v->a, v->b }); n = v->b; }
@@ -2526,13 +2480,10 @@ static int h_str_app(Ctx *c, int kind, u64 a, u64 b, u32 cc, const Val *v) { if 
     return 0;
 }
 
-/* Append `n` bytes of state at `src` (a window onto a text field) to a string field in place, as h_str_app (kind, a, b, cc the
-   same): one copy from field to field. Overlapping bytes go through the text area first. */
-static int h_str_app_at(Ctx *c, int kind, u64 a, u64 b, u32 cc, u64 src, u32 n) { if (kind & 1) RD_ANY(M_(c)); else RD_AT(M_(c), a, 4 + b);
+/* Append `n` bytes of state at `src` (a window onto a text field) to a string field in place, as h_str_app (kind, len_at, bytes_at,
+   cap the same): one copy from field to field. Overlapping bytes go through the text area first. */
+static int h_str_app_at(Ctx *c, int kind, u64 len_at, u64 bytes_at, u64 cap, u64 src, u32 n) { if (kind & 1) RD_ANY(M_(c)); else RD_AT(M_(c), len_at, 4 + cap);
     Mito *m = M_(c);
-    u64 len_at, bytes_at, cap;
-    if (kind & 1) { const MitoColl *k = coll(&m->mem, (u32)a); len_at = caddr(m, (u32)a, b, cc); bytes_at = caddr(m, (u32)a, b, cc + 1); cap = k->cols[cc + 1].n; }
-    else { len_at = a; bytes_at = a + 4; cap = b; }
     u64 cur = (kind & 2) ? 0 : rd(&m->mem, len_at, 4);
     if (cur + n > cap) { err(m, E_TOOLONG, 413); a_str(&m->emsg, "string of "); a_u64(&m->emsg, cur + n); a_str(&m->emsg, " bytes does not fit string<"); a_u64(&m->emsg, cap); a_str(&m->emsg, ">"); return -1; }
     if ((kind & 4) && not_ascii(m, m->mem.base + src, n)) return -1;
@@ -2548,13 +2499,10 @@ static int h_str_app_at(Ctx *c, int kind, u64 a, u64 b, u32 cc, u64 src, u32 n) 
 }
 
 /* Write pieces (text, integers, floats, bools, formatted as `+` would) to a string field in one call: appended after what it holds,
-   or from the start when `clear` (an assignment). kind, a, b, cc as h_str_app. The length is read and written once, the destination
-   saved piece by piece; integers are formatted straight into the field. */
-static int h_str_set(Ctx *c, int kind, u64 a, u64 b, u32 cc, int clear, const Val *v, u32 nv) { if (kind & 1) RD_ANY(M_(c)); else RD_AT(M_(c), a, 4 + b);
+   or from the start when `clear` (an assignment). kind, len_at, bytes_at, cap as h_str_app. The length is read and written once, the
+   destination saved piece by piece; integers are formatted straight into the field. */
+static int h_str_set(Ctx *c, int kind, u64 len_at, u64 bytes_at, u64 cap, int clear, const Val *v, u32 nv) { if (kind & 1) RD_ANY(M_(c)); else RD_AT(M_(c), len_at, 4 + cap);
     Mito *m = M_(c);
-    u64 len_at, bytes_at, cap;
-    if (kind & 1) { const MitoColl *k = coll(&m->mem, (u32)a); len_at = caddr(m, (u32)a, b, cc); bytes_at = caddr(m, (u32)a, b, cc + 1); cap = k->cols[cc + 1].n; }
-    else { len_at = a; bytes_at = a + 4; cap = b; }
     u64 start = clear ? 0 : rd(&m->mem, len_at, 4), cur = start;
     u32 mark = m->text.len;
     for (u32 i = 0; i < nv; i++) {
@@ -2587,11 +2535,6 @@ static int h_id_get(Ctx *c, u32 t, i64 v, u32 *s, u32 *idx) {
     *s = 0; *idx = 0;
     if (slot1 && deref_quiet(m, t, slot1 - 1, (u32)((u64)v >> 32), &out)) { *s = 1; *idx = (u32)out; }
     return 0;
-}
-/* The stored id of item `idx` of top-level checked pool `t`. */
-static int h_id_of(Ctx *c, u32 t, u32 idx, i64 *out) {
-    Mito *m = M_(c); u32 g = (u32)rd(&m->mem, gaddr(&m->mem, t, idx), 4);
-    *out = (i64)(((u64)g << 32) | ((u64)idx + 1)); return 0;
 }
 /* `log(a, b, ...)`: the values, formatted as `+` would and separated by spaces, on one line of standard error with the line they
    were logged from; not part of the answer. */
@@ -2801,10 +2744,6 @@ static int h_answer(Ctx *c, u32 kind) { M_(c)->ctype = kind; return 0; }
 /* text sent as it is (an HTML or plain-text answer): from the text area, from state, from a text column */
 static int h_raw_txt(Ctx *c, const Txt *t) { Mito *m = M_(c); return a_put(&m->out, m->text.p + t->off, t->len) ? 0 : resp_full(m); }
 static int h_raw_at(Ctx *c, u64 at, u32 n) { Mito *m = M_(c); return a_put(&m->out, m->mem.base + at, n) ? 0 : resp_full(m); }
-static int h_raw_col(Ctx *c, u32 cid, u32 idx, u32 ci) {
-    Mito *m = M_(c); u64 a = caddr(m, cid, idx, ci); u32 n = (u32)rd(&m->mem, a, 4);
-    return a_put(&m->out, m->mem.base + caddr(m, cid, idx, ci + 1), n) ? 0 : resp_full(m); /* the bytes are the next column */
-}
 /* text into markup: & < > as entities, and " inside an attribute's double quotes */
 static int a_html(Area *o, const u8 *s, u64 n, u32 attr) {
     u64 b = 0;
@@ -2819,10 +2758,6 @@ static int a_html(Area *o, const u8 *s, u64 n, u32 attr) {
 }
 static int h_html_txt(Ctx *c, const Txt *t, u32 attr) { Mito *m = M_(c); return a_html(&m->out, m->text.p + t->off, t->len, attr) ? 0 : resp_full(m); }
 static int h_html_at(Ctx *c, u64 at, u32 n, u32 attr) { Mito *m = M_(c); return a_html(&m->out, m->mem.base + at, n, attr) ? 0 : resp_full(m); }
-static int h_html_col(Ctx *c, u32 cid, u32 idx, u32 ci, u32 attr) {
-    Mito *m = M_(c); u64 a = caddr(m, cid, idx, ci); u32 n = (u32)rd(&m->mem, a, 4);
-    return a_html(&m->out, m->mem.base + caddr(m, cid, idx, ci + 1), n, attr) ? 0 : resp_full(m); /* the bytes are the next column */
-}
 /* A static answer's ETag (a quoted hash): `ETag` and `Cache-Control: no-cache` (the browser keeps it and asks again each time);
    *nm 1 when If-None-Match names it (or is *), and the answer is then 304 with no body. */
 static int h_etag(Ctx *c, const char *tag, u32 n, int *nm) {

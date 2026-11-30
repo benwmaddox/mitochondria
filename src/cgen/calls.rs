@@ -150,7 +150,6 @@ impl<'p> G<'p> {
         if compared {
             // a string column against a literal or another column is compared where it is, without copying it into the text area
             if let Some(e) = self.inline_text_cmp(&l, &r, code) { return Ok(CV::Bool(e)); }
-            let flip = [0, 1, 4, 5, 2, 3][code];
             // a window onto a plain field or a piece of a field: compared where it is, against a literal or another field
             let place = |g: &mut Self, v: &CV| -> Option<(i32, String, String)> { match v {
                 CV::Lit(s) => Some((1, format!("{}ULL", intern_lit(s.as_bytes())), format!("{}", s.len()))),
@@ -158,25 +157,14 @@ impl<'p> G<'p> {
                 CV::Sub(b, from, n) => Some((0, g.sub_bytes_at(b, from), format!("(u32)({})", n))),
                 _ => None,
             } };
-            if matches!(l, CV::PlainStr(_) | CV::Sub(..)) || matches!(r, CV::PlainStr(_) | CV::Sub(..)) {
+            let field = |v: &CV| matches!(v, CV::PlainStr(_) | CV::StateStr(..) | CV::Sub(..));
+            if field(&l) || field(&r) {
                 if let (Some((ak, ao, an)), Some((bk, bo, bn))) = (place(self, &l), place(self, &r)) {
                     let t = self.tmp("r");
                     self.line(&format!("int {};", t));
                     self.call(&format!("c->h->str_cmp_at(c, {}, {}, {}, {}, {}, {}, {}, &{})", code, ak, ao, an, bk, bo, bn, t));
                     return Ok(CV::Bool(format!("({} != 0)", t)));
                 }
-            }
-            let res = match (&l, &r) {
-                (CV::StateStr(c, i, ci), CV::Lit(s)) => Some((format!("c->h->str_cmp_lit(c, {}, {}, {}, {}, {}, {}, &@)", code, c, i, ci, intern_lit(s.as_bytes()), s.len()), ())),
-                (CV::Lit(s), CV::StateStr(c, i, ci)) => Some((format!("c->h->str_cmp_lit(c, {}, {}, {}, {}, {}, {}, &@)", flip, c, i, ci, intern_lit(s.as_bytes()), s.len()), ())),
-                (CV::StateStr(c, i, ci), CV::StateStr(d, j, cj)) => Some((format!("c->h->str_cmp_col(c, {}, {}, {}, {}, {}, {}, {}, &@)", code, c, i, ci, d, j, cj), ())),
-                _ => None,
-            };
-            if let Some((call, ())) = res {
-                let t = self.tmp("r");
-                self.line(&format!("int {};", t));
-                self.call(&call.replace('@', &t));
-                return Ok(CV::Bool(format!("({} != 0)", t)));
             }
         }
         let (lb, rb) = (self.txt_bound(&l), self.txt_bound(&r));
@@ -344,8 +332,7 @@ impl<'p> G<'p> {
                 B::HtmlRaw => match a.next() {
                     Some(CV::Lit(s)) => self.out(&s),
                     Some(CV::Txt(t)) => self.line(&format!("if ({}.present) CALL(c->h->raw_txt(c, &{}));", t, t)),
-                    Some(CV::StateStr(cc, idx, ci)) => self.call(&format!("c->h->raw_col(c, {}, {}, {})", cc, idx, ci)),
-                    Some(CV::PlainStr(off)) => { let at = self.sub_bytes_at(&CV::PlainStr(off), "0"); let n = self.field_len(&CV::PlainStr(off)); self.call(&format!("c->h->raw_at(c, {}, (u32)({}))", at, n)); }
+                    Some(f @ (CV::PlainStr(_) | CV::StateStr(..))) => { let at = self.sub_bytes_at(&f, "0"); let n = self.field_len(&f); self.call(&format!("c->h->raw_at(c, {}, (u32)({}))", at, n)); }
                     Some(CV::Null) => {}
                     _ => return no("`html_raw` takes text: `{html_raw(styles)}`"),
                 },
@@ -539,7 +526,10 @@ impl<'p> G<'p> {
         if let (true, Some(code)) = (generic, BUILTINS.iter().position(|x| *x == bi)) {
             // arguments as one Val array; the interpreter's builtin computes the result
             let mut names = Vec::new();
+            // `token(item)`: where the item's `secret` is goes along, worked out here (the runtime never looks a field up by name)
+            let secret = match (bi, a.first()) { (B::Token, Some(CV::Item(c, _) | CV::Ref(c, _, _))) if tab(*c).is_none() => Some(self.secret_info(*c)), _ => None };
             for v in a { names.push(self.val(v)?); }
+            if let Some(sec) = secret { names.push(format!("(Val){{ 1, 0, 0, {}LL, 0 }}", sec)); }
             let argv = self.tmp("argv");
             if names.is_empty() { self.line(&format!("Val {}[1];", argv)); } else { self.line(&format!("Val {}[{}] = {{ {} }};", argv, names.len(), names.join(", "))); }
             let r = self.tmp("v");
@@ -566,7 +556,8 @@ impl<'p> G<'p> {
             B::Auth => {
                 let Some(CV::Coll(c, inst)) = a.first() else { return no("auth(pool)") };
                 if inst != "0" { return no("auth of a nested pool"); }
-                let t = self.tmp("i"); self.line(&format!("u32 {};", t)); self.call(&format!("c->h->auth(c, {}, &{})", c, t));
+                let sec = if tab(*c).is_some() { 0 } else { self.secret_info(*c) };
+                let t = self.tmp("i"); self.line(&format!("u32 {};", t)); self.call(&format!("c->h->auth(c, {}, {}LL, &{})", c, sec, t));
                 CV::Item(*c, t)
             }
             B::Min | B::Max => {

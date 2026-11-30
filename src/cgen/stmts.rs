@@ -136,12 +136,13 @@ impl<'p> G<'p> {
                         CV::PlainStr(off) => {
                             let Some(cap) = self.plain_str_cap(*off) else { return no(format!("`{}` is a text of a size the compiler could not find", n)) };
                             self.may_write_plain(*off)?;
-                            self.str_append(if ascii { 4 } else { 0 }, format!("{}ULL", off), format!("{}ULL", cap), 0, clear, &pieces, env)
+                            self.str_append(if ascii { 4 } else { 0 }, format!("{}ULL", off), format!("{}ULL", off + 4), format!("{}ULL", cap), clear, &pieces, env)
                         }
-                        CV::StateStr(c, idx, ci) => {
+                        CV::StateStr(c, _, ci) => {
                             let path = self.prog.colls[*c].cols[*ci].path.clone();
                             self.may_write_col(*c, &path)?;
-                            self.str_append(if ascii { 5 } else { 1 }, format!("{}ULL", c), format!("(u64)({})", idx), *ci as u32, clear, &pieces, env)
+                            let (a, b, cc) = self.str_place(&cur)?;
+                            self.str_append(if ascii { 5 } else { 1 }, a, b, cc, clear, &pieces, env)
                         }
                         _ => unreachable!(),
                     };
@@ -225,12 +226,18 @@ impl<'p> G<'p> {
                             self.field_store_seen(at, None);
                             let v = self.expr(rhs, env, None)?;
                             let v = self.id_store_value(target, v, f)?;
-                            let vv = self.val(v)?;
-                            self.call(&format!("c->h->store_plain(c, {}, {}, {}, &{})", at, code, cap, vv));
+                            // an id is an i64 at its offset
+                            self.skip_save = self.unlogged_at(at);
+                            let inline = self.scalar_store(4, format!("{}ULL", at), &v, &format!("c->h->store_plain(c, {}, {}, {}, &@VAL)", at, code, cap), true, at % 8 == 0)?;
+                            self.skip_save = false;
+                            if !inline {
+                                let vv = self.val(v)?;
+                                self.call(&format!("c->h->store_plain(c, {}, {}, {}, &{})", at, code, cap, vv));
+                            }
                             return Ok(());
                         }
                         let ascii = code == 20 && range.is_some();
-                        if code == 20 { if let Some((clear, pieces)) = str_pieces(&Expr::Field(base.clone(), f.clone()), rhs) { return self.str_append(if ascii { 4 } else { 0 }, format!("{}ULL", at), format!("{}ULL", cap), 0, clear, &pieces, env); } }
+                        if code == 20 { if let Some((clear, pieces)) = str_pieces(&Expr::Field(base.clone(), f.clone()), rhs) { return self.str_append(if ascii { 4 } else { 0 }, format!("{}ULL", at), format!("{}ULL", at + 4), format!("{}ULL", cap), clear, &pieces, env); } }
                         let v = self.expr(rhs, env, None)?;
                         if ascii { self.ascii_lit(&v, f)?; }
                         let mut v = match range { Some(r) if code != 20 => self.in_field_range(v, r, f)?, _ => v };
@@ -262,18 +269,29 @@ impl<'p> G<'p> {
                 if let Some(target) = self.prog.id_at(crate::layout::IdAt::Col(c, ci)) {
                     let v = self.expr(rhs, env, None)?;
                     let v = self.id_store_value(target, v, &path)?;
-                    let vv = self.val(v)?;
-                    self.call(&format!("c->h->store(c, {}, {}, {}, &{})", c, idx, ci, vv));
+                    self.skip_save = self.prog.colls[c].unlogged;
+                    let inline = self.int_store(c, &idx, ci, None, &v, &format!("c->h->store(c, {}, {}, {}, &@VAL)", c, idx, ci))?;
+                    self.skip_save = false;
+                    if !inline {
+                        let vv = self.val(v)?;
+                        self.call(&format!("c->h->store(c, {}, {}, {}, &{})", c, idx, ci, vv));
+                    }
                     return Ok(());
                 }
                 let is_text = matches!(self.prog.colls[c].cols[ci].kind, CKind::StrLen);
                 let ascii = is_text && self.prog.colls[c].cols[ci].range.is_some();
                 if is_text {
-                    if let Some((clear, pieces)) = str_pieces(&Expr::Field(base.clone(), f.clone()), rhs) { return self.str_append(if ascii { 5 } else { 1 }, format!("{}ULL", c), format!("(u64)({})", idx), ci as u32, clear, &pieces, env); }
+                    if let Some((clear, pieces)) = str_pieces(&Expr::Field(base.clone(), f.clone()), rhs) { let (a, b, cc) = self.str_place(&CV::StateStr(c, idx.clone(), ci))?; return self.str_append(if ascii { 5 } else { 1 }, a, b, cc, clear, &pieces, env); }
                 }
                 let v = self.expr(rhs, env, None)?;
                 if ascii { self.ascii_lit(&v, &path)?; }
                 let v = match self.prog.colls[c].cols[ci].range { Some(r) if !is_text => self.in_field_range(v, r, &path)?, _ => v };
+                if is_text {
+                    let (a, b, cc) = self.str_place(&CV::StateStr(c, idx.clone(), ci))?;
+                    let vv = self.val(v)?;
+                    self.call(&format!("c->h->store_txt(c, {}, {}, {}, {}, &{})", a, b, cc, ascii as i32, vv));
+                    return Ok(());
+                }
                 self.skip_save = self.prog.colls[c].unlogged;
                 let inline = self.int_store(c, &idx, ci, None, &v, &format!("c->h->store(c, {}, {}, {}, &@VAL)", c, idx, ci))?;
                 self.skip_save = false;
@@ -339,8 +357,20 @@ impl<'p> G<'p> {
                         let plain = if coll.children.iter().any(|x| x.0.is_empty()) { None } else { coll.cols.iter().position(|x| x.path.is_empty()) };
                         let Some(ci) = plain else { self.fail(500, "only an item that is a plain value can be assigned; assign its fields"); return Ok(()); };
                         let v = self.expr(rhs, env, None)?;
-                        let vv = self.val(v)?;
-                        self.call(&format!("c->h->store(c, {}, {}, {}, &{})", c, t, ci, vv));
+                        if matches!(self.prog.colls[c].cols[ci].kind, CKind::StrLen) {
+                            let ascii = self.prog.colls[c].cols[ci].range.is_some();
+                            let (a, b, cc) = self.str_place(&CV::StateStr(c, t.clone(), ci))?;
+                            let vv = self.val(v)?;
+                            self.call(&format!("c->h->store_txt(c, {}, {}, {}, {}, &{})", a, b, cc, ascii as i32, vv));
+                            return Ok(());
+                        }
+                        self.skip_save = self.prog.colls[c].unlogged;
+                        let inline = self.int_store(c, &t, ci, None, &v, &format!("c->h->store(c, {}, {}, {}, &@VAL)", c, t, ci))?;
+                        self.skip_save = false;
+                        if !inline {
+                            let vv = self.val(v)?;
+                            self.call(&format!("c->h->store(c, {}, {}, {}, &{})", c, t, ci, vv));
+                        }
                     }
                     _ => return no("only fixed arrays and collections can be assigned by index"),
                 }

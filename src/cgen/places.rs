@@ -700,9 +700,8 @@ impl<'p> G<'p> {
             CV::Null => {}
             CV::Lit(s) => { let e = html_escape(&s, attr); self.out(&e); }
             CV::Txt(t) => self.line(&format!("if ({}.present) CALL(c->h->html_txt(c, &{}, {}));", t, t, mode)),
-            CV::PlainStr(off) => { let at = self.sub_bytes_at(&CV::PlainStr(off), "0"); let n = self.field_len(&CV::PlainStr(off)); self.call(&format!("c->h->html_at(c, {}, (u32)({}), {})", at, n, mode)); }
+            f @ (CV::PlainStr(_) | CV::StateStr(..)) => { let at = self.sub_bytes_at(&f, "0"); let n = self.field_len(&f); self.call(&format!("c->h->html_at(c, {}, (u32)({}), {})", at, n, mode)); }
             CV::Sub(base, from, count) => { let at = self.sub_bytes_at(&base, &from); self.call(&format!("c->h->html_at(c, {}, (u32)({}), {})", at, count, mode)); }
-            CV::StateStr(c, idx, ci) => self.call(&format!("c->h->html_col(c, {}, {}, {}, {})", c, idx, ci, mode)),
             CV::Int(e) => self.call(&format!("c->h->json_i64(c, {})", e)),
             CV::Flt(e) => self.call(&format!("c->h->json_f64(c, {})", e)),
             CV::Bool(e) if e == "1" || e == "0" => self.out(if e == "1" { "true" } else { "false" }),
@@ -716,9 +715,8 @@ impl<'p> G<'p> {
         match v {
             CV::Lit(s) => self.out(&s),
             CV::Txt(t) => self.line(&format!("if ({}.present) CALL(c->h->raw_txt(c, &{}));", t, t)),
-            CV::PlainStr(off) => { let at = self.sub_bytes_at(&CV::PlainStr(off), "0"); let n = self.field_len(&CV::PlainStr(off)); self.call(&format!("c->h->raw_at(c, {}, (u32)({}))", at, n)); }
+            f @ (CV::PlainStr(_) | CV::StateStr(..)) => { let at = self.sub_bytes_at(&f, "0"); let n = self.field_len(&f); self.call(&format!("c->h->raw_at(c, {}, (u32)({}))", at, n)); }
             CV::Sub(base, from, count) => { let at = self.sub_bytes_at(&base, &from); self.call(&format!("c->h->raw_at(c, {}, (u32)({}))", at, count)); }
-            CV::StateStr(c, idx, ci) => self.call(&format!("c->h->raw_col(c, {}, {}, {})", c, idx, ci)),
             _ => return no(format!("a Response<{}> answer is text", what)),
         }
         Ok(())
@@ -732,10 +730,9 @@ impl<'p> G<'p> {
             CV::Bool(e) => self.line(&format!("CALL({} ? c->h->out(c, \"true\", 4) : c->h->out(c, \"false\", 5));", e)),
             CV::Lit(s) => { let j = json_lit(&s); self.out(&j); }
             CV::Txt(t) => self.line(&format!("CALL({}.present ? c->h->json_txt(c, &{}) : c->h->out(c, \"null\", 4));", t, t)),
-            CV::PlainStr(off) => { let at = self.sub_bytes_at(&CV::PlainStr(off), "0"); let n = self.field_len(&CV::PlainStr(off)); self.call(&format!("c->h->json_at(c, {}, (u32)({}))", at, n)); }
+            f @ (CV::PlainStr(_) | CV::StateStr(..)) => { let at = self.sub_bytes_at(&f, "0"); let n = self.field_len(&f); self.call(&format!("c->h->json_at(c, {}, (u32)({}))", at, n)); }
             CV::Sub(base, from, count) => { let at = self.sub_bytes_at(&base, &from); self.call(&format!("c->h->json_at(c, {}, (u32)({}))", at, count)); }
             CV::Any(v) => self.call(&format!("c->h->json_val(c, &{})", v)),
-            CV::StateStr(c, idx, ci) => self.call(&format!("c->h->json_col(c, {}, {}, {})", c, idx, ci)),
             CV::Null => self.out("null"),
             CV::Vec(n, _) => return no(format!("a {} cannot be written into an answer: read its lanes with `.lane(k)` or `.mask()`", vectors::vec_name(n))),
             CV::Ref(t, s, k) if tab(t).is_some() => { self.line(&format!("if ({} == 0) {{ CALL(c->h->out(c, \"null\", 4)); }}", s)); self.line(&format!("else CALL(c->h->json_i64(c, (i64)({})));", k)); }

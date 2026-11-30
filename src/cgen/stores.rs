@@ -11,7 +11,7 @@ impl<'p> G<'p> {
             let (start, first) = (g.body.len(), g.txt_escapes.len());
             g.block(body, env)?;
             let code = &g.body[start..];
-            let builds = ["->lit(", "->col_txt(", "->plain_txt(", "->arr_txt(", "->builtin(", "->binop(", "->input(", "->field_val("].iter().any(|h| code.contains(h))
+            let builds = ["->lit(", "->plain_txt(", "->arr_txt(", "->builtin(", "->binop(", "->input("].iter().any(|h| code.contains(h))
                 || g.specs.borrow().iter().any(|sp| code.contains(&format!("{}(c", sp.name)));
             if builds && !g.txt_escapes[first..].iter().any(|slot| *slot < it.slot) {
                 let mark = g.tmp("tm");
@@ -237,8 +237,8 @@ impl<'p> G<'p> {
         Ok(true)
     }
     /// The item index of position `k` in collection `c`, instance `inst`, in a new `u32` (its name is returned). A pool
-    /// is checked in line from its layout (in range, below the high-water mark, live bit set: what `h_index` checks); a
-    /// failure, or a list, goes through the helper, which finds the position not live and says so.
+    /// is checked in line from its layout (in range, below the high-water mark, live bit set: what `h_index` checks), a list
+    /// from its length and head; a failure goes through the helper, which finds the position not live and says so.
     pub(super) fn index_of(&mut self, c: usize, inst: &str, k: &str) -> String {
         let t = self.tmp("i");
         self.line(&format!("u32 {};", t));
@@ -261,7 +261,21 @@ impl<'p> G<'p> {
             self.line(&format!("{} = (u32)((u64)({}) * {}ULL + (u64){});", t, inst, cap, q));
             self.close("}");
         } else {
-            self.call(&format!("c->h->index(c, {}, {}, {}, &{})", c, inst, k, t));
+            // a list: position k of an instance is slot (head + k) mod cap; its length and head are u32s at offsets fixed here (the
+            // header holds every instance's length, then every instance's head)
+            let (cap, len_at, head_at) = (coll.cap, coll.hdr, coll.hdr + 4 * coll.mult);
+            let (q, x) = (self.tmp("q"), self.tmp("x"));
+            self.open("{");
+            self.line(&format!("i64 {} = {};", q, k));
+            self.line(&format!("if (RANGE_({q} < 0 || {q} >= (i64)LD_U32({len_at}, {inst}))) {{"));
+            self.depth += 1;
+            self.call(&format!("c->h->index(c, {}, {}, {}, &{})", c, inst, q, t));
+            self.depth -= 1;
+            self.line("}");
+            // head < cap and k < length <= cap, so one subtraction wraps it
+            self.line(&format!("u64 {x} = (u64)LD_U32({head_at}, {inst}) + (u64){q};"));
+            self.line(&format!("{t} = (u32)((u64)({inst}) * {cap}ULL + ({x} >= {cap}ULL ? {x} - {cap}ULL : {x}));"));
+            self.close("}");
         }
         t
     }

@@ -64,9 +64,34 @@ impl<'p> G<'p> {
         Ok(())
     }
 
-    /// Append pieces to a string field in place (`kind` 0 plain, 1 an item's column; a, b, cc as `str_app` takes them), emptying it first
-    /// when `clear` (an assignment). A piece that is not text is formatted as `+` would.
-    pub(super) fn str_append(&mut self, kind: i32, a: String, b: String, cc: u32, clear: bool, pieces: &[&'p Expr], env: &mut Vec<Option<CV>>) -> R<()> {
+    /// Where pool `c`'s `secret` field is, for the runtime's session checks: (column offset << 8) | its scalar code, 0 when the pool has no
+    /// `secret` and 99 when it is not an integer (the runtime then fails as it always has).
+    pub(super) fn secret_info(&self, c: usize) -> i64 {
+        match self.prog.colls[c].cols.iter().find(|x| x.path == "secret") {
+            None => 0,
+            Some(col) => match &col.kind {
+                CKind::Scalar(s) => match plain_code(&Ty::Scalar(*s)) { Some((code, _)) if (1..=8).contains(&code) => ((col.off as i64) << 8) | code as i64, _ => 99 },
+                _ => 99,
+            },
+        }
+    }
+    /// Where a text field's length and bytes are and how many bytes it holds (C expressions: offset arithmetic only, worked out here).
+    pub(super) fn str_place(&self, field: &CV) -> R<(String, String, String)> {
+        match field {
+            CV::PlainStr(off) => {
+                let Some(cap) = self.plain_str_cap(*off) else { return no("a text of a size the compiler could not find") };
+                Ok((self.len_at(field), self.sub_bytes_at(field, "0"), format!("{}ULL", cap)))
+            }
+            CV::StateStr(c, _, ci) => {
+                let CKind::StrBytes(m) = self.prog.colls[*c].cols[*ci + 1].kind else { unreachable!("a string column's bytes follow its length") };
+                Ok((self.len_at(field), self.sub_bytes_at(field, "0"), format!("{}ULL", m)))
+            }
+            _ => unreachable!("a text field"),
+        }
+    }
+    /// Append pieces to a string field in place (`kind` bit 0 an item's column, bit 2 ascii; its length at `a`, its bytes at `b`, `cc`
+    /// of them, as `str_place` gives them), emptying it first when `clear` (an assignment). A piece that is not text is formatted as `+` would.
+    pub(super) fn str_append(&mut self, kind: i32, a: String, b: String, cc: String, clear: bool, pieces: &[&'p Expr], env: &mut Vec<Option<CV>>) -> R<()> {
         // no window among the pieces: all of them in one call
         let vals: Vec<CV> = pieces.iter().map(|p| self.expr(p, env, None)).collect::<R<Vec<CV>>>()?;
         if kind & 4 != 0 { for v in &vals { self.ascii_lit(v, "the field")?; } }
@@ -158,8 +183,26 @@ impl<'p> G<'p> {
         }
         let (s, i) = (self.tmp("r"), self.tmp("i"));
         self.line(&format!("u32 {} = 0, {} = 0;", s, i));
-        self.call(&format!("c->h->id_get(c, {}, {}, &{}, &{})", target, v, s, i));
+        let k = &self.prog.colls[target];
+        if k.is_list() {
+            self.call(&format!("c->h->id_get(c, {}, {}, &{}, &{})", target, v, s, i));
+            return CV::Ref(target, s, i);
+        }
+        // the id is (generation << 32) | (slot + 1): the item is still there when its slot is below the high-water mark, its live bit
+        // is set and (a checked pool) its generation matches; each test is a load at an offset fixed here, in the order that keeps
+        // every load inside committed memory (as the runtime's deref)
+        let (x, q) = (self.tmp("v"), self.tmp("q"));
+        let gen = if k.checked() { format!(" && LD_U32({}, {q}) == (u32)((u64){x} >> 32)", k.gen) } else { String::new() };
+        self.line(&format!("u64 {x} = (u64)({v}); u64 {q} = ({x} & 0xFFFFFFFFULL) - 1;"));
+        self.line(&format!("if (({x} & 0xFFFFFFFFULL) != 0 && {q} < {cap}ULL && {q} < (u64)LD_U32({hdr}, 0) && ((LD_U64({live}, {q} >> 6) >> ({q} & 63)) & 1){gen}) {{ {s} = 1; {i} = (u32){q}; }}",
+            cap = k.cap, hdr = k.hdr, live = k.live));
         CV::Ref(target, s, i)
+    }
+    /// The id of item `e` of pool `target` as stored: (generation << 32) | (slot + 1), the generation read at its offset (0 for a pool
+    /// that is not checked).
+    fn id_of(&self, target: usize, e: &str) -> String {
+        let k = &self.prog.colls[target];
+        if k.checked() { format!("(i64)(((u64)LD_U32({}, {}) << 32) | ((u64)({}) + 1))", k.gen, e, e) } else { format!("(i64)((u64)({}) + 1)", e) }
     }
     /// A value stored into an id field of pool `target`: an item, a `T?` or null, as its id (0 for null).
     pub(super) fn id_store_value(&mut self, target: usize, v: CV, what: &str) -> R<CV> {
@@ -175,12 +218,13 @@ impl<'p> G<'p> {
         let wrong = |g: &Self, c: usize| no(format!("`{}` holds an id of {}, given an item of {}", what, g.prog.colls[target].name, g.prog.colls[c].name));
         Ok(match v {
             CV::Null => CV::Int("0LL".into()),
-            CV::Item(c, e) => { if c != target { return wrong(self, c); } let t = self.tmp("v"); self.line(&format!("i64 {} = 0;", t)); self.call(&format!("c->h->id_of(c, {}, {}, &{})", target, e, t)); CV::Int(t) }
+            CV::Item(c, e) => { if c != target { return wrong(self, c); } let t = self.tmp("v"); let id = self.id_of(target, &e); self.line(&format!("i64 {} = {};", t, id)); CV::Int(t) }
             CV::Ref(c, s, e) => {
                 if c != target { return wrong(self, c); }
                 let t = self.tmp("v");
                 self.line(&format!("i64 {} = 0;", t));
-                self.open(&format!("if ({} != 0) {{", s)); self.call(&format!("c->h->id_of(c, {}, {}, &{})", target, e, t)); self.close("}");
+                let id = self.id_of(target, &e);
+                self.line(&format!("if ({} != 0) {} = {};", s, t, id));
                 CV::Int(t)
             }
             _ => return no(format!("`{}` holds an id: give it an item, a value that may be null, or `null`", what)),
@@ -234,7 +278,7 @@ impl<'p> G<'p> {
                 self.call(&format!("c->h->arr_txt(c, {}, (u32)({}), &{})", at, count, t));
                 Ok(t)
             }
-            CV::StateStr(c, idx, ci) => { let t = self.tmp("t"); self.line(&format!("Txt {};", t)); self.call(&format!("c->h->col_txt(c, {}, {}, {}, &{})", c, idx, ci, t)); Ok(t) }
+            b @ CV::StateStr(..) => { let at = self.sub_bytes_at(&b, "0"); let n = self.field_len(&b); let t = self.tmp("t"); self.line(&format!("Txt {};", t)); self.call(&format!("c->h->arr_txt(c, {}, (u32)({}), &{})", at, n, t)); Ok(t) }
             _ => no("expected a string"),
         }
     }
@@ -489,15 +533,8 @@ impl<'p> G<'p> {
                 return self.load(&off.to_string(), &format!("(i64)({}) * {} + {}", idx, n, k), sc);
             }
             CV::Null => { let Some(l) = dead else { return no(format!("`.{}` of `null`", f)) }; self.line(&format!("goto {};", l)); return Ok(CV::Null); }
-            CV::Any(x) => {
-                // an item whose collection is known only at run time: the interpreter's own field lookup
-                if let Some(l) = dead { self.line(&format!("if ({}.tag == 0) goto {};", x, l)); }
-                if dead.is_none() { return no(format!("`.{}` of a value whose kind is only known when the program runs, which may be null: check it first with `if exists(x) {{ ... }}` (inside, x is the item), or give a fallback with `or(...)`", f)); }
-                let r = self.tmp("v");
-                self.line(&format!("Val {};", r));
-                self.call(&format!("c->h->field_val(c, &{}, {}, {}, &{})", x, c_lit(f.as_bytes()), f.len(), r));
-                return Ok(CV::Any(r));
-            }
+            // a field is found when compiling, never by its name when the program runs: a value whose kind is known only then has none
+            CV::Any(_) => return no(format!("`.{}` of a value whose kind is only known when the program runs: give it a known kind (an item, or `if exists(x) {{ ... }}`)", f)),
             _ => { self.fail(500, &format!("`.{}` needs an item or a state struct", f)); return Ok(CV::Null); }
         };
         if let Some(t) = tab(c) { return self.table_field(t, idx, &path); }

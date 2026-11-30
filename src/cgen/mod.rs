@@ -27,15 +27,13 @@ typedef struct { u8 *base; void *run; const H *h; u8 *dirty; u8 *committed; int 
 struct H {
     int (*out)(Ctx *, const char *, u32);                      /* append bytes to the response */
     int (*json_i64)(Ctx *, i64);                               /* append an integer as JSON */
-    int (*json_col)(Ctx *, u32, u32, u32);                     /* append column (coll, idx, col) of a live item as JSON */
     int (*json_txt)(Ctx *, const Txt *);                       /* append a request-text string as JSON (null if absent) */
     int (*json_val)(Ctx *, const Val *);                       /* append any value as JSON */
-    int (*auth)(Ctx *, u32, u32 *);                            /* the item of pool `coll` named by the request's token, or 401 */
+    int (*auth)(Ctx *, u32, i64, u32 *);                            /* the item of pool `coll` named by the request's token, or 401 */
     int (*index)(Ctx *, u32, u32, i64, u32 *);                 /* item k of instance `inst` of `coll`, checked live, or 404 */
     int (*lit)(Ctx *, const char *, u32, Txt *);               /* copy bytes into the request's text area */
     int (*fail)(Ctx *, int, const char *, u32);                /* fail the request with a status and message */
     int (*dead)(Ctx *);                                        /* fail: a reference that is no longer live was used */
-    int (*col_txt)(Ctx *, u32, u32, u32, Txt *);               /* copy a string column of an item into the text area */
     int (*plain_txt)(Ctx *, u64, Txt *);                       /* copy a plain (record-style) string at an offset into the text area */
     int (*binop)(Ctx *, int, const Val *, const Val *, Val *); /* an operator (OPS order) on values of run-time kind */
     int (*truthy)(Ctx *, const Val *, int *);                  /* is a value true (bool), or an error for other kinds */
@@ -50,14 +48,13 @@ struct H {
     int (*builtin)(Ctx *, int, const Val *, u32, Val *);       /* a builtin (BUILTINS order) on argument values */
     int (*json_f64)(Ctx *, double);                            /* append a float as JSON (shortest form; null if not finite) */
     int (*elem)(Ctx *, i64, u32);                              /* check index k into a fixed array of n */
+    int (*store_txt)(Ctx *, u64, u64, u64, int, const Val *);    /* a value stored in an item's string column: length at, bytes at, capacity, ascii */
     int (*store_elem)(Ctx *, u32, u32, u32, i64, const Val *); /* journaled write of element k of array column (coll, idx, col) */
     int (*sel_mark)(Ctx *, u32 *);                             /* start collecting items for a loop: a mark to come back to */
     int (*sel_add)(Ctx *, u32);                                /* collect an item */
     int (*sel_limit)(Ctx *, u32, i64, u32 *);                  /* keep at most `limit` of what was collected; how many */
     int (*sel_get)(Ctx *, u32, u32, u32 *);                    /* the k-th collected item */
     int (*sel_end)(Ctx *, u32);                                /* drop what was collected since the mark */
-    int (*field_val)(Ctx *, const Val *, const char *, u32, Val *); /* field `name` of an item held as a value */
-    int (*store_field)(Ctx *, const Val *, const char *, u32, const Val *); /* journaled write of field `name` of such an item */
     int (*free_val)(Ctx *, const Val *);                       /* free an item held as a value (null: nothing) */
     int (*was_dead)(Ctx *);                                    /* was the error just returned a dead reference or a slot not live? (clears it) */
     int (*input)(Ctx *, int, const char *, u32, int, i64, i64, Val *); /* a typed input of the endpoint (src, name, kind, lo, hi) */
@@ -70,8 +67,6 @@ struct H {
     int (*fill_elems)(Ctx *, u64, u32, i64, i64, i64, int);   /* set `count` elements of `esize` bytes of an array at a byte offset to a value (its bits), from a position; the last is 1 for plain state */
     int (*clear_coll)(Ctx *, u32, u32);                         /* empty a collection (one instance) at once, with what its items hold; the writes are in the undo log */
     int (*count_below)(Ctx *, u64, u32, i64, i64, int, i64 *);      /* how many of the first n elements of an array (kind code, at a byte offset) are below a target (at most it when inclusive) */
-    int (*str_cmp_lit)(Ctx *, int, u32, u32, u32, u32, u32, int *); /* a string column against a literal (op in OPS order), compared where they are: no copy */
-    int (*str_cmp_col)(Ctx *, int, u32, u32, u32, u32, u32, u32, int *); /* a string column against another */
     int (*save_line)(Ctx *, u64, u32);                         /* the first write of the request to a line: the undo log saves it (the inline test found its bit clear) */
     int (*commit_range)(Ctx *, u64, u32);                      /* commit the page of a store the inline test found uncommitted */
     int (*save_range)(Ctx *, u64, u64);                        /* save a range to the undo log before a loop that stores into it (lines already saved are skipped) */
@@ -81,23 +76,20 @@ struct H {
     int (*rq_put)(Ctx *, int, const char *, u32, const Val *);  /* a test's request: a body field (0) or a header (1), by name */
     int (*rq_send)(Ctx *, int, const Txt *, i64 *, Txt *);       /* a test's request: send it (method, path); its status and body */
     int (*json_field)(Ctx *, const Txt *, const char *, u32, Txt *); /* a top-level field of a JSON object text, as text (null: absent) */
-    int (*str_app)(Ctx *, int, u64, u64, u32, const Val *);      /* append a value to a string field in place (kind: plain/column, and empty it first) */
-    int (*str_app_at)(Ctx *, int, u64, u64, u32, u64, u32);      /* the same from n bytes of state at an offset (a window onto a text field): one copy */
-    int (*str_set)(Ctx *, int, u64, u64, u32, int, const Val *, u32); /* several pieces at once (from the start when the int is 1): one call */
+    int (*str_app)(Ctx *, int, u64, u64, u64, const Val *);      /* append a value to a string field in place: kind, length at, bytes at, capacity */
+    int (*str_app_at)(Ctx *, int, u64, u64, u64, u64, u32);      /* the same from n bytes of state at an offset (a window onto a text field): one copy */
+    int (*str_set)(Ctx *, int, u64, u64, u64, int, const Val *, u32); /* several pieces at once (from the start when the int is 1): one call */
     int (*json_at)(Ctx *, u64, u32);                             /* n bytes of state at an offset (a window onto text) as a JSON string, read where they are */
     int (*str_cmp_at)(Ctx *, int, int, u64, u32, int, u64, u32, int *); /* two texts compared where they are (each in state or a literal) */
     int (*id_get)(Ctx *, u32, i64, u32 *, u32 *);                /* a stored id read back: still that item (1, its index) or not (0) */
-    int (*id_of)(Ctx *, u32, u32, i64 *);                       /* the stored id of an item (slot + 1, generation) */
     int (*log)(Ctx *, u32, const Val *, u32);                    /* `log(...)`: values on a line of standard error, with the source line */
     int (*answer)(Ctx *, u32);                                   /* the answer's content type: 0 JSON, 1 HTML, 2 plain text */
     int (*raw_txt)(Ctx *, const Txt *);                          /* text of the text area added to the answer as it is */
     int (*raw_at)(Ctx *, u64, u32);                              /* n bytes of state at an offset added to the answer as they are */
-    int (*raw_col)(Ctx *, u32, u32, u32);                        /* a text column added to the answer as it is */
     int (*see_other)(Ctx *, const Txt *);                        /* a 303 answer to a path on this server (checked) */
     int (*set_cookie)(Ctx *, const char *, u32, const Txt *, i64, int); /* a Set-Cookie line on the answer: name, value (checked), max age, HttpOnly */
     int (*html_txt)(Ctx *, const Txt *, u32);                    /* text of the text area into markup, escaped (1: inside an attribute) */
     int (*html_at)(Ctx *, u64, u32, u32);                        /* n bytes of state into markup, escaped */
-    int (*html_col)(Ctx *, u32, u32, u32, u32);                  /* a text column into markup, escaped */
     int (*etag)(Ctx *, const char *, u32, int *);                /* a static answer's ETag: set, and *1 when the browser already has it (304) */
     int (*trim)(Ctx *, const Txt *, Txt *);                      /* a text without spaces, tabs and line breaks at either end (same bytes) */
     int (*tget)(Ctx *, u32, u32, u32, Val *);                    /* a table's row's column: table, row id, column */
@@ -586,7 +578,7 @@ fn count_costs(body: &str) -> Costs {
         bump(&mut c.queries, t.matches("->titer(").count() + t.matches("->tfind(").count() + t.matches("->tcount(").count());
         bump(&mut c.reads, t.matches("->tget(").count());
         bump(&mut c.writes, t.matches("->tinsert(").count() + t.matches("->tset(").count() + t.matches("->tadd(").count() + t.matches("->tdel(").count() + t.matches("->tclear(").count());
-        bump(&mut c.texts, ["->lit(", "->col_txt(", "->plain_txt(", "->arr_txt(", "->str_app(", "->str_app_at(", "->str_set("].iter().map(|h| t.matches(h).count()).sum::<usize>() + t.matches("->binop(c, 6,").count());
+        bump(&mut c.texts, ["->lit(", "->plain_txt(", "->arr_txt(", "->str_app(", "->str_app_at(", "->str_set("].iter().map(|h| t.matches(h).count()).sum::<usize>() + t.matches("->binop(c, 6,").count());
         for ch in t.chars() { if ch == '}' { stack.pop(); } }
         if t.ends_with('{') { stack.push(t.starts_with("for (") || t.starts_with("while (")); }
     }

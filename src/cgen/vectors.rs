@@ -257,8 +257,8 @@ impl<'p> G<'p> {
                         (format!("BP_({} + (i64)({}) * {})", bytes.off, idx, m), format!("LD_U32({}, {})", lenoff, idx))
                     }
                     CV::PlainStr(off) => {
-                        let len = self.str_lens.get(off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off));
-                        (format!("BP_({})", off + 4), len)
+                        let len = self.str_lens.get(off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off.c()));
+                        (format!("BP_({})", (*off + 4).c()), len)
                     }
                     CV::Sub(base, from, count) => (format!("BP_({})", self.sub_bytes_at(base, from)), count.clone()),
                     _ => return no(format!("`t.{}(i)` loads from a text", name)),

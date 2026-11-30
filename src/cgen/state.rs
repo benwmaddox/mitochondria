@@ -3,7 +3,7 @@ use super::*;
 
 impl<'p> G<'p> {
     pub(super) fn new(prog: &'p Program, api: &'p Api, ep: &'p Endpoint, slot_kinds: &'p [((Option<u32>, u32), K)], ret_kinds: &'p [(u32, K)], recursive: &'p [bool], specs: &'p std::cell::RefCell<Vec<Spec>>) -> G<'p> {
-        G { ret_ctx: None, pending_ctx: None, var_iv: std::collections::HashMap::new(), wslots: Default::default(), wargs: Vec::new(), wskip: false, loop_frames: Vec::new(), var_depth: std::collections::HashMap::new(), loop_stmts: None, loop_entry: None, loop_heads: None, rq_touched: Vec::new(), uses_spec: false, wrote_state: std::cell::Cell::new(false), narrowed: Vec::new(), txt_bounds: std::collections::HashMap::new(), region_lets: Vec::new(), own_region: false, region_live: 0, region_peak: 0, region_unbounded: Vec::new(), txt_caps: std::collections::HashMap::new(), prog, api, ep, body: String::new(), n: 0, depth: 0, inlining: Vec::new(), ret: Vec::new(), frame: None, slot_kinds, ret_kinds, widen: None, errs: Vec::new(), u32_vars: std::collections::HashSet::new(), rest: &[], var_names: std::collections::HashSet::new(), fast_sites: std::collections::HashSet::new(), skip_save: false, presave: None, checked: Vec::new(), at: (0, 0), test: false, str_lens: std::collections::HashMap::new(), loop_n: 0, loops: Vec::new(), loop_hint: None, versioned: 0, txt_escapes: Vec::new(), recursive, specs, dep: false, inl: 0, ranges: std::collections::HashMap::new(), or_dead: None, loop_body: None, merged: Vec::new(), scr_top: 0, spec_key: None, scr_n: 0, spec_rec: false, immut: std::collections::HashSet::new() }
+        G { bases: Vec::new(), ret_ctx: None, pending_ctx: None, var_iv: std::collections::HashMap::new(), wslots: Default::default(), wargs: Vec::new(), wskip: false, loop_frames: Vec::new(), var_depth: std::collections::HashMap::new(), loop_stmts: None, loop_entry: None, loop_heads: None, rq_touched: Vec::new(), uses_spec: false, wrote_state: std::cell::Cell::new(false), narrowed: Vec::new(), txt_bounds: std::collections::HashMap::new(), region_lets: Vec::new(), own_region: false, region_live: 0, region_peak: 0, region_unbounded: Vec::new(), txt_caps: std::collections::HashMap::new(), prog, api, ep, body: String::new(), n: 0, depth: 0, inlining: Vec::new(), ret: Vec::new(), frame: None, slot_kinds, ret_kinds, widen: None, errs: Vec::new(), u32_vars: std::collections::HashSet::new(), rest: &[], var_names: std::collections::HashSet::new(), fast_sites: std::collections::HashSet::new(), skip_save: false, presave: None, checked: Vec::new(), at: (0, 0), test: false, str_lens: std::collections::HashMap::new(), loop_n: 0, loops: Vec::new(), loop_hint: None, versioned: 0, txt_escapes: Vec::new(), recursive, specs, dep: false, inl: 0, ranges: std::collections::HashMap::new(), or_dead: None, loop_body: None, merged: Vec::new(), scr_top: 0, spec_key: None, scr_n: 0, spec_rec: false, immut: std::collections::HashSet::new() }
     }
 
     /// An endpoint's typed inputs, read and checked before its body, into slots 0.. in order. For a request with a body,
@@ -192,7 +192,7 @@ impl<'p> G<'p> {
         Ok(())
     }
     // ---- struct values: locals are places in the request region's scratch area ("Struct values" in DESIGN.md) ----
-    pub(super) fn in_scratch(&self, off: usize) -> bool { let (a, n) = self.prog.scratch; off >= a && off < a + n }
+    pub(super) fn in_scratch(&self, off: At) -> bool { let Some(off) = off.konst() else { return false }; let (a, n) = self.prog.scratch; off >= a && off < a + n }
     /// A place of `size` bytes in the scratch area for a struct value: from the area's start in the code of an endpoint or an inlined function (given back at the end of the
     /// block, so locals of blocks that do not overlap share it); in a C function generated apart from the area's top end, one place for each local, kept for the whole program
     /// (such a function is never running twice at once, and its caller's places are lower).
@@ -240,20 +240,21 @@ impl<'p> G<'p> {
         self.line(&format!("/*SCR {} {} {}*/", off, n, if ok { cells.join(" ") } else { "!".to_string() }));
     }
     /// The bytes of the request struct the code reads or writes here are ones the endpoint must find zeroed first.
-    pub(super) fn touch_range(&mut self, off: usize, n: usize) {
+    pub(super) fn touch_range(&mut self, off: At, n: usize) {
         let Some((ro, rn)) = self.prog.request else { return };
+        let Some(off) = off.konst() else { return }; // a shared copy's base is never the request struct
         if off < ro || off >= ro + rn { return; }
         let r = (off, off + n.max(1));
         if !self.rq_touched.contains(&r) { self.rq_touched.push(r); }
     }
     /// A store into every number leaf of struct `sid` at `off` that no range is proven for (the whole-program ranges of what each field holds: see `generate_with`).
-    pub(super) fn seen_struct(&mut self, sid: usize, off: usize) {
+    pub(super) fn seen_struct(&mut self, sid: usize, off: At) {
         for k in 0..self.prog.structs[sid].fields.len() {
             let (t, at) = (self.prog.structs[sid].fields[k].1.clone(), off + self.prog.structs[sid].offs[k]);
             self.seen_ty(&t, at);
         }
     }
-    pub(super) fn seen_ty(&mut self, t: &Ty, at: usize) {
+    pub(super) fn seen_ty(&mut self, t: &Ty, at: At) {
         match t {
             Ty::Scalar(_) => self.field_store_seen(at, None),
             Ty::Arr(e, n) => match &**e { Ty::Scalar(_) => self.field_store_seen(at, None), e => { let sz = self.prog.plain_size(e).0; for i in 0..*n { self.seen_ty(e, at + i * sz); } } },
@@ -264,21 +265,25 @@ impl<'p> G<'p> {
     /// Copy struct `sid` from the place at `src` to the one at `dst` (a whole copy, as a memmove: the places may be the same or overlap). A destination in the state is a state
     /// write: it saves the logged lines it covers for the undo log first, and counts for the endpoint's reads and the whole-program ranges; one in the request region (the
     /// scratch area, the request struct) is the request's own and is not.
-    pub(super) fn copy_struct(&mut self, sid: usize, dst: usize, src: usize) -> R<()> {
+    pub(super) fn copy_struct(&mut self, sid: usize, dst: At, src: At) -> R<()> {
         let n = self.prog.structs[sid].size;
         if dst == src || n == 0 { return Ok(()); }
         self.touch_range(src, n);
         let (ro, rn) = self.prog.request.unwrap_or((0, 0));
-        let own = (dst >= ro && dst < ro + rn) || self.in_scratch(dst);
+        let own = dst.konst().map_or(false, |d| d >= ro && d < ro + rn) || self.in_scratch(dst);
         if own { self.touch_range(dst, n); } else {
             self.may_write_plain(dst)?;
-            self.may_write_plain(dst + n - 1)?;
+            self.may_write_plain(dst + (n - 1))?;
             self.seen_struct(sid, dst);
-            for l in dst / 64..=(dst + n - 1) / 64 {
-                if !self.unlogged_at((l * 64).max(dst)) { self.line(&format!("SAVE_({}ULL, 64);", l * 64)); }
+            match dst.konst() {
+                Some(d) => for l in d / 64..=(d + n - 1) / 64 {
+                    if !self.unlogged_at(At::fixed((l * 64).max(d))) { self.line(&format!("SAVE_({}ULL, 64);", l * 64)); }
+                },
+                // a shared copy's base: where its lines fall is known only when it runs
+                None => if !self.unlogged_at(dst) { self.call(&format!("c->h->save_range(c, {}, {})", dst.c_u64(), n)); },
             }
         }
-        self.line(&format!("{}({}ULL, {}ULL, {});", if own { "SCRMOVE" } else { "MOVE_" }, dst, src, n));
+        self.line(&format!("{}({}, {}, {});", if own { "SCRMOVE" } else { "MOVE_" }, dst.c_u64(), src.c_u64(), n));
         Ok(())
     }
     /// `Name { f: e, ..base }` (the parser's `__mito__struct("Name", mode, fields...)`): a new struct place, all zero: its fields are set by the assignments that follow.
@@ -303,7 +308,7 @@ impl<'p> G<'p> {
         let n = self.prog.structs[sid].size;
         self.scratch_marker(sid, off);
         self.line(&format!("SCRZERO({}ULL, {});", off, n));
-        Ok(CV::Plain(sid, off))
+        Ok(CV::Plain(sid, At::fixed(off)))
     }
     /// The slot of the local at the root of `e` (`v`, `v.pos.x`, `v.xs[i]`), and its name.
     pub(super) fn root_local(e: &Expr) -> Option<(&str, u32)> {
@@ -321,8 +326,11 @@ impl<'p> G<'p> {
         Ok(())
     }
     /// Writing the plain value at `off` from here: an instance's plain state is its own.
-    pub(super) fn may_write_plain(&self, off: usize) -> R<()> {
-        if !self.in_scratch(off) && self.prog.request.map_or(true, |(a, n)| off < a || off >= a + n) { self.wrote_state.set(true); } // the request struct is the request's own
+    pub(super) fn may_write_plain(&self, off: At) -> R<()> {
+        // a shared copy's base: never the request struct or an instance's state (see `shareable`), so a state write
+        let Some(off) = off.konst() else { self.wrote_state.set(true); return Ok(()) };
+        let off_at = At::fixed(off);
+        if !self.in_scratch(off_at) && self.prog.request.map_or(true, |(a, n)| off < a || off >= a + n) { self.wrote_state.set(true); } // the request struct is the request's own
         for m in &self.prog.instances {
             let Some((start, size)) = self.prog.plain_path(&m.name) else { continue };
             if off >= start && off < start + size && self.module_code().as_deref() != Some(m.name.as_str()) { return Err(self.module_err(m, &format!("the state of {}", m.name))); }
@@ -384,7 +392,7 @@ impl<'p> G<'p> {
                 CV::Item(c, e) => { pks.push(PK::V(K::Item(c))); cargs.push(e); }
                 CV::Ref(c, s, i) => { pks.push(PK::V(K::Ref(c))); cargs.push(s); cargs.push(i); }
                 CV::Null => pks.push(PK::V(K::Null)),
-                CV::Plain(sd, o) => { let n = self.prog.structs[sd].size; self.line(&format!("/*SCRX {} {}*/", o, n)); pks.push(PK::Plain(sd, o)) } // the callee has this place's offset built in: src/scalar.rs must keep it in memory
+                CV::Plain(sd, o) => { let n = self.prog.structs[sd].size; let Some(o) = o.konst() else { return no("a shared struct place passed on (not yet)") }; self.line(&format!("/*SCRX {} {}*/", o, n)); pks.push(PK::Plain(sd, o)) } // the callee has this place's offset built in: src/scalar.rs must keep it in memory
                 _ => return no("passing a struct field or array of an item to a recursive function is not compiled yet"),
             }
         }
@@ -495,7 +503,8 @@ impl<'p> G<'p> {
                     PK::TxtB(b) => { g.txt_bounds.insert(format!("p{}", i), *b); CV::Txt(format!("p{}", i)) }
                     PK::V(K::Any) => CV::Any(format!("p{}", i)),
                     PK::V(K::Null) => CV::Null,
-                    PK::Plain(sd, o) | PK::V(K::Plain(sd, o)) => CV::Plain(*sd, *o),
+                    PK::Plain(sd, o) => CV::Plain(*sd, At::fixed(*o)),
+                    PK::V(K::Plain(sd, o)) => CV::Plain(*sd, *o),
                     PK::V(K::Coll(c)) => CV::Coll(*c, format!("p{}", i)),
                     PK::V(K::Vec(n)) => CV::Vec(*n, format!("p{}", i)),
                 });
@@ -577,7 +586,7 @@ impl<'p> G<'p> {
             // a struct that is a field of the state (not an item) is passed as a view of where it lives: the argument's own place decides, so this only stands for "that struct"
             [] if t.coll.is_none() && self.plain_used(sid) => {
                 if t.opt { return no(format!("`{}?`: a plain struct is part of the state, it cannot be null", t.name)); }
-                return Ok(K::Plain(sid, usize::MAX));
+                return Ok(K::Plain(sid, At::fixed(usize::MAX)));
             }
             [] => return no(match &t.coll { Some(p) => format!("`{}` is not held by `{}`", t.name, p), None => format!("no collection holds `{}` items", t.name) }),
             _ => return no(format!("several collections hold `{}` items: write `{} in path` with the one this takes ({})", t.name, t.name, holders.iter().map(|&c| coll_name(self.prog, c)).collect::<Vec<_>>().join(", "))),
@@ -636,11 +645,24 @@ impl<'p> G<'p> {
         self.line(&format!("if (UNLIKELY({x} < {} || {x} > {})) FAIL(400, {}, {});", c_i64(lo), c_i64(hi), c_lit(msg.as_bytes()), msg.len()));
         Ok(CV::Int(x))
     }
-    /// Is the byte at plain-state offset `off` kept out of the undo log (an unlogged field)?
-    pub(super) fn unlogged_at(&self, off: usize) -> bool { self.in_scratch(off) || self.prog.unlogged.iter().any(|(a, b)| off >= *a && off < *b) }
+    /// The fixed offset `a` stands for when the question is about its struct's type, not the place: for a shared copy's base, the place
+    /// the copy was first made for (every place of a shape has the same fields).
+    pub(super) fn rep(&self, a: At) -> usize { if a.base == 0 { a.k } else { self.bases[a.base as usize - 1].1 + a.k } }
+    /// The range every store in the program kept the plain field at `a` inside: none is known through a shared copy's base.
+    pub(super) fn field_range(&self, a: At) -> Option<(i64, i64)> { a.konst().and_then(|k| FIELD_RANGES.with(|fr| fr.borrow().0.get(&k).copied())) }
+    /// Is the byte at `a` kept out of the undo log (an unlogged field, or a struct local)? Through a shared copy's base: as its shape
+    /// says (a logged and an unlogged place never share a copy).
+    pub(super) fn unlogged_at(&self, a: At) -> bool { let Some(off) = a.konst() else { return self.bases[a.base as usize - 1].2 }; self.in_scratch(At::fixed(off)) || self.prog.unlogged.iter().any(|(a, b)| off >= *a && off < *b) }
     /// A store of `range` (None: not proven) into the plain integer field at `at`, for the whole-program field ranges.
-    pub(super) fn field_store_seen(&mut self, at: usize, range: Option<(i64, i64)>) {
-        if self.in_scratch(at) || self.prog.request.map_or(false, |(a, n)| at >= a && at < a + n) { return; } // the request struct starts zeroed every request; left alone
+    pub(super) fn field_store_seen(&mut self, at: At, range: Option<(i64, i64)>) {
+        let Some(at) = at.konst() else {
+            // a store through a shared copy's base may land in any place of its struct: none of them keeps a proven range for that field
+            let sid = self.bases[at.base as usize - 1].0;
+            for p in self.prog.plain_places(sid) { self.field_store_seen(At::fixed(p + at.k), None); }
+            return;
+        };
+        let at_c = At::fixed(at);
+        if self.in_scratch(at_c) || self.prog.request.map_or(false, |(a, n)| at >= a && at < a + n) { return; } // the request struct starts zeroed every request; left alone
         FIELD_RANGES.with(|fr| {
             let mut fr = fr.borrow_mut();
             let e = fr.1.entry(at).or_insert(range);

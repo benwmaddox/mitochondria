@@ -128,7 +128,7 @@ impl<'p> G<'p> {
             for site in sites {
                 let (off, n, esz) = match self.expr(site.arr, env, None)? {
                     CV::PlainArr(off, e, n) => (off, format!("{}LL", n), self.prog.plain_size(&e).0),
-                    CV::PlainStr(off) if reads_only && !site.store => (off + 4, format!("(i64)LD_U32({}, 0)", off), 1),
+                    CV::PlainStr(off) if reads_only && !site.store => (off + 4, format!("(i64)LD_U32({}, 0)", off.c()), 1),
                     _ => continue,
                 };
                 let (smin, smax) = match site.off {
@@ -146,7 +146,7 @@ impl<'p> G<'p> {
                 let nonempty = format!("{} >= {}", vmax, vmin);
                 self.line(&format!("if ({guard} && {nonempty} && !({smin} >= 0 && {smax} < {n})) {guard} = 0;"));
                 // an array kept out of the undo log has nothing to save before the loop stores into it
-                if site.store && !self.unlogged_at(off) { saves.push((nonempty, format!("{}ULL + (u64)({}) * {}ULL", off, smin, esz), format!("(u64)({} - {} + 1) * {}ULL", smax, smin, esz))); }
+                if site.store && !self.unlogged_at(off) { saves.push((nonempty, format!("{} + (u64)({}) * {}ULL", off.c_u64(), smin, esz), format!("(u64)({} - {} + 1) * {}ULL", smax, smin, esz))); }
                 fast.insert(site.idx as *const Expr);
             }
         }
@@ -431,7 +431,8 @@ impl<'p> G<'p> {
     /// A whole plain field or array of at most PRESAVE_MAX bytes stored into inside a loop: saved to the undo log before the loop (whatever
     /// the loop then writes there is restored from that copy), so its stores skip the per-store test. False outside loops. The save is the
     /// stores' own inline test, once per line: a loop entered very often (a small loop in a recursive function) pays no more than before.
-    pub(super) fn presaved(&mut self, off: usize, size: usize) -> bool {
+    pub(super) fn presaved(&mut self, off: At, size: usize) -> bool {
+        let Some(off) = off.konst() else { return false }; // a shared copy's base: its stores test as they go
         const PRESAVE_MAX: usize = 512; // eight 64-byte lines: each is one inline test before the loop, about what one store's test costs
         let Some(list) = &mut self.presave else { return false };
         if size > PRESAVE_MAX { return false; }

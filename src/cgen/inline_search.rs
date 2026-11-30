@@ -19,8 +19,8 @@ impl<'p> G<'p> {
                 (format!("STP_({}ULL + (u64)({idx}) * {m}ULL)", bytes.off), format!("(u64)LD_U32({lenoff}, {idx})"))
             }
             CV::PlainStr(off) => {
-                let len = self.str_lens.get(off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off));
-                (format!("STP_({}ULL)", off + 4), format!("(u64)({len})"))
+                let len = self.str_lens.get(off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off.c()));
+                (format!("STP_({})", (*off + 4).c_u64()), format!("(u64)({len})"))
             }
             CV::Sub(base, from, count) => (format!("STP_({})", self.sub_bytes_at(base, from)), format!("(u64)({count})")),
             _ => return None,

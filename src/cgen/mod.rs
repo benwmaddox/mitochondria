@@ -606,13 +606,13 @@ enum CV {
     Ref(usize, String, String),     // a followed reference: target pool, slot+1 (0 = null), index
     Coll(usize, String),            // collection, C expression for the instance
     StateStr(usize, String, usize), // a string column of an item: collection, item index, column (read where it is used: a window)
-    PlainStr(usize),                // a plain string at an offset (read where it is used: a window)
+    PlainStr(At),                   // a plain string where `At` says (read where it is used: a window)
     Sub(Box<CV>, String, String),   // a piece of a text field (`substr`): the field (StateStr or PlainStr), the start and the count; a window
-    Plain(usize, usize),            // a plain struct: struct id, offset
+    Plain(usize, At),               // a plain struct: struct id, where it is
     Part(usize, String, String),    // a struct-valued field of an item: collection, item index, path of the field
     ArrCol(usize, String, usize),   // a fixed-array field of an item: collection, item index, column
     Elem(usize, String, String, String), // one struct of an item's array of structs: collection, item index, path of the array, element index (held)
-    PlainArr(usize, Ty, usize),     // a plain fixed array: offset, element type, length
+    PlainArr(At, Ty, usize),        // a plain fixed array: where it is, element type, length
     Vec(u8, String),                // a byte vector of 16, 32 or 64 lanes (docs/design/vectors.md): C expression of type V16, V32 or V64
     Resp(String, String),           // a test's request's answer: its status (i64) and body (Txt), read as `.status` and `.body`
     Null,
@@ -624,7 +624,7 @@ enum CV {
 /// `bound`: the most bytes of text a return so far gave (None: none yet, or one not known: `unbounded`)
 /// `mark`: the text area's length when the function began, which a `return` of a value that is not text cuts back to (placeholders
 /// `/*RCUT mark*/` until the body is compiled: kept as cuts when the body built region text, dropped otherwise)
-struct Ret { dest: Option<(usize, usize)>, var: String, label: String, kind: Option<K>, func: bool, sel: Option<String>, bound: Option<usize>, unbounded: bool, mark: String, ivs: Vec<Option<(i64, i64)>> }
+struct Ret { dest: Option<(usize, At)>, var: String, label: String, kind: Option<K>, func: bool, sel: Option<String>, bound: Option<usize>, unbounded: bool, mark: String, ivs: Vec<Option<(i64, i64)>> }
 
 /// The place a `write` parameter of a number or bool stands for. `Var`: a `var` local of the caller (its C name, and its slot in the caller), which the parameter shares. The others: a field (`Field`) or
 /// an element (`Index`) of the base the first hidden value is (and the index the second): the callee's hidden slots `hb`, `hb + 1` hold them, `hb + 2` the value being assigned, and `loc` is
@@ -633,6 +633,23 @@ struct Ret { dest: Option<(usize, usize)>, var: String, label: String, kind: Opt
 enum WShape { Var(String, Option<u32>), Field(String), Index }
 #[derive(Clone)]
 struct WPlace<'p> { shape: WShape, hidden: Vec<CV>, hb: u32, loc: Option<&'p Expr> }
+
+/// Where a plain value (a struct, text or array in plain state, or a struct local) is: byte offset `k` fixed when compiling (`base` 0),
+/// or offset `k` from where struct parameter `base` of a shared C function starts (`pb1`, `pb2`, ...: one copy of a function serves
+/// every place of a struct's shape, each access still one load at base plus an offset known here). Formatted only through `c` and
+/// `c_u64`, so code that needs a fixed offset says so (`konst`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct At { pub base: u32, pub k: usize }
+impl At {
+    pub fn fixed(k: usize) -> At { At { base: 0, k } }
+    /// The offset when it is fixed.
+    pub fn konst(self) -> Option<usize> { if self.base == 0 { Some(self.k) } else { None } }
+    /// A C expression of the byte offset.
+    pub fn c(self) -> String { if self.base == 0 { self.k.to_string() } else if self.k == 0 { format!("pb{}", self.base) } else { format!("(pb{} + {})", self.base, self.k) } }
+    /// The same, as a u64 literal when fixed.
+    pub fn c_u64(self) -> String { if self.base == 0 { format!("{}ULL", self.k) } else if self.k == 0 { format!("pb{}", self.base) } else { format!("(pb{} + {}ULL)", self.base, self.k) } }
+}
+impl std::ops::Add<usize> for At { type Output = At; fn add(self, d: usize) -> At { At { base: self.base, k: self.k + d } } }
 
 /// How an argument is passed to a generated C function: a value of a kind, or an instance of a collection.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -702,7 +719,7 @@ struct ScratchUse { unique: std::collections::HashMap<(String, usize), (usize, u
 
 /// The kind of a value that a `var` or a function's result holds, when it must be the same everywhere.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum K { Null, Int, Flt, Bool, Txt, Any, Item(usize), Ref(usize), Coll(usize), Plain(usize, usize), Vec(u8) }
+enum K { Null, Int, Flt, Bool, Txt, Any, Item(usize), Ref(usize), Coll(usize), Plain(usize, At), Vec(u8) }
 
 /// The smallest kind that holds values of both kinds: null joins strings and references (which have their own empty
 /// value) or becomes a general value; an item and a reference to the same pool join as a reference.
@@ -752,7 +769,7 @@ fn type_text(prog: &Program, v: &CV) -> String {
         CV::Lit(_) | CV::Txt(_) | CV::StateStr(..) | CV::PlainStr(..) | CV::Sub(..) => "string".into(), CV::Null => "null".into(), CV::Any(_) => "any".into(),
         CV::Item(c, _) => item(*c), CV::Ref(c, ..) => format!("{}?", item(*c)),
         CV::Coll(c, _) => format!("coll {}", coll_name(prog, *c)),
-        CV::Plain(sd, o) => format!("plain {}@{}", prog.structs[*sd].name, o),
+        CV::Plain(sd, o) => format!("plain {}@{}", prog.structs[*sd].name, o.c()),
         CV::Vec(n, _) => vectors::vec_name(*n),
         CV::Part(..) => "part".into(), CV::ArrCol(..) => "arrcol".into(), CV::Elem(..) => "elem".into(), CV::Resp(..) => "response".into(), CV::PlainArr(_, t, n) => format!("plainarr {:?}[{}]", t, n),
     }
@@ -830,7 +847,7 @@ struct G<'p> {
     region_unbounded: Vec<String>,
     /// the C names of capped `var`s of text (`var acc: text<N>`) and their caps
     txt_caps: std::collections::HashMap<String, usize>,
-    prog: &'p Program, api: &'p Api, ep: &'p Endpoint, body: String, n: usize, depth: usize, inlining: Vec<u32>, ret: Vec<Ret>, ret_ctx: Option<Option<usize>>, pending_ctx: Option<Option<usize>>,
+    prog: &'p Program, api: &'p Api, ep: &'p Endpoint, body: String, n: usize, depth: usize, inlining: Vec<u32>, ret: Vec<Ret>, ret_ctx: Option<Option<At>>, pending_ctx: Option<Option<At>>,
     frame: Option<u32>,                                  // the function whose slots `env` holds (None: the endpoint)
     slot_kinds: &'p [((Option<u32>, u32), K)],           // widened kinds of `var` and `let` slots
     ret_kinds: &'p [(u32, K)],                           // widened result kinds of functions
@@ -843,7 +860,7 @@ struct G<'p> {
     loop_hint: Option<(i64, i64)>, // the next range loop's counter interval, proven by a versioning guard (its fast copy)
     at: (u32, u32), // the source line and column of the statement being generated (for error messages)
     test: bool, // generating a test: `return` gives its result
-    str_lens: std::collections::HashMap<usize, String>, // plain text fields' lengths read before a loop that writes no state (by offset)
+    str_lens: std::collections::HashMap<At, String>, // plain text fields' lengths read before a loop that writes no state (by offset)
     loop_n: u32, // labels of loops, numbered on their own
     loops: Vec<(String, String, bool, bool)>, // the loops being generated, innermost last: break label, continue label, whether each is used
     checked: Vec<(String, u64)>, // range tests done since the last statement start, block boundary, label or goto: (index, size) need not be tested again
@@ -866,6 +883,9 @@ struct G<'p> {
     /// Struct values (locals): where the next one goes in the scratch area (bytes from its start; given back at the end of a block); in a C function
     /// generated apart (`spec_key`), each local has its own place from the area's top end instead, `scr_n` counting them; `spec_rec`: that function is recursive
     scr_top: usize, spec_key: Option<String>, scr_n: usize, spec_rec: bool,
+    /// In a shared C function: for each struct parameter whose place is a base (`At::base` n is entry n - 1), its struct, the place the
+    /// copy was first made for, and whether its shape is unlogged.
+    bases: Vec<(usize, usize, bool)>,
     /// slots of `let` struct locals (their fields may not be assigned): (function, slot)
     immut: std::collections::HashSet<(Option<u32>, u32)>,
 }

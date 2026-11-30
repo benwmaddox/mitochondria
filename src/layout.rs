@@ -209,6 +209,24 @@ impl Program {
     pub fn global(&self, name: &str) -> Option<usize> { self.globals.iter().position(|g| g.name == name) }
     /// Where a path of plain structs from the state starts and how many bytes it covers (`game.board`, a module
     /// instance's state).
+    /// Every place in plain state that holds a struct `sid` (fields of plain structs, at any depth, and elements of plain arrays of
+    /// structs): their offsets.
+    pub fn plain_places(&self, sid: usize) -> Vec<usize> {
+        fn walk(p: &Program, t: &Ty, at: usize, sid: usize, out: &mut Vec<usize>) {
+            match t {
+                Ty::Struct(s) => {
+                    if *s == sid { out.push(at); }
+                    let sd = &p.structs[*s];
+                    for (k, (_, ft)) in sd.fields.iter().enumerate() { walk(p, ft, at + sd.offs[k], sid, out); }
+                }
+                Ty::Arr(e, n) if matches!(**e, Ty::Struct(_) | Ty::Arr(..)) => { let sz = p.plain_size(e).0; for i in 0..*n { walk(p, e, at + i * sz, sid, out); } }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for g in &self.globals { if g.coll.is_none() { walk(self, &g.ty, g.off, sid, &mut out); } }
+        out
+    }
     pub fn plain_path(&self, path: &str) -> Option<(usize, usize)> {
         let mut parts = path.split('.');
         let g = &self.globals[self.global(parts.next()?)?];

@@ -136,7 +136,7 @@ impl<'p> G<'p> {
                         CV::PlainStr(off) => {
                             let Some(cap) = self.plain_str_cap(*off) else { return no(format!("`{}` is a text of a size the compiler could not find", n)) };
                             self.may_write_plain(*off)?;
-                            self.str_append(if ascii { 4 } else { 0 }, format!("{}ULL", off), format!("{}ULL", off + 4), format!("{}ULL", cap), clear, &pieces, env)
+                            self.str_append(if ascii { 4 } else { 0 }, off.c_u64(), (*off + 4).c_u64(), format!("{}ULL", cap), clear, &pieces, env)
                         }
                         CV::StateStr(c, _, ci) => {
                             let path = self.prog.colls[*c].cols[*ci].path.clone();
@@ -222,22 +222,22 @@ impl<'p> G<'p> {
                         let at = off + sd.offs[k];
                         let range = sd.ranges[k];
                         self.may_write_plain(at)?;
-                        if let Some(target) = self.prog.id_at(crate::layout::IdAt::Plain(at)) {
+                        if let Some(target) = self.prog.id_at(crate::layout::IdAt::Plain(self.rep(at))) {
                             self.field_store_seen(at, None);
                             let v = self.expr(rhs, env, None)?;
                             let v = self.id_store_value(target, v, f)?;
                             // an id is an i64 at its offset
                             self.skip_save = self.unlogged_at(at);
-                            let inline = self.scalar_store(4, format!("{}ULL", at), &v, &format!("c->h->store_plain(c, {}, {}, {}, &@VAL)", at, code, cap), true, at % 8 == 0)?;
+                            let inline = self.scalar_store(4, at.c_u64(), &v, &format!("c->h->store_plain(c, {}, {}, {}, &@VAL)", at.c(), code, cap), true, self.rep(at) % 8 == 0)?;
                             self.skip_save = false;
                             if !inline {
                                 let vv = self.val(v)?;
-                                self.call(&format!("c->h->store_plain(c, {}, {}, {}, &{})", at, code, cap, vv));
+                                self.call(&format!("c->h->store_plain(c, {}, {}, {}, &{})", at.c(), code, cap, vv));
                             }
                             return Ok(());
                         }
                         let ascii = code == 20 && range.is_some();
-                        if code == 20 { if let Some((clear, pieces)) = str_pieces(&Expr::Field(base.clone(), f.clone()), rhs) { return self.str_append(if ascii { 4 } else { 0 }, format!("{}ULL", at), format!("{}ULL", at + 4), format!("{}ULL", cap), clear, &pieces, env); } }
+                        if code == 20 { if let Some((clear, pieces)) = str_pieces(&Expr::Field(base.clone(), f.clone()), rhs) { return self.str_append(if ascii { 4 } else { 0 }, at.c_u64(), (at + 4).c_u64(), format!("{}ULL", cap), clear, &pieces, env); } }
                         let v = self.expr(rhs, env, None)?;
                         if ascii { self.ascii_lit(&v, f)?; }
                         let mut v = match range { Some(r) if code != 20 => self.in_field_range(v, r, f)?, _ => v };
@@ -249,10 +249,10 @@ impl<'p> G<'p> {
                         }
                         let code = if ascii { 21 } else { code };
                         self.skip_save = self.unlogged_at(at) || (code != 21 && self.presaved(at, scalar_bytes(code) as usize));
-                        if self.scalar_store(code, format!("{}ULL", at), &v, &format!("c->h->store_plain(c, {}, {}, {}, &@VAL)", at, code, cap), true, at % scalar_bytes(code) as usize == 0)? { return Ok(()); }
+                        if self.scalar_store(code, at.c_u64(), &v, &format!("c->h->store_plain(c, {}, {}, {}, &@VAL)", at.c(), code, cap), true, self.rep(at) % scalar_bytes(code) as usize == 0)? { return Ok(()); }
                         self.skip_save = false;
                         let vv = self.val(v)?;
-                        self.call(&format!("c->h->store_plain(c, {}, {}, {}, &{})", at, code, cap, vv));
+                        self.call(&format!("c->h->store_plain(c, {}, {}, {}, &{})", at.c(), code, cap, vv));
                         return Ok(());
                     }
                     CV::Null => return no(format!("assigning `.{}` of `null`", f)),
@@ -345,9 +345,9 @@ impl<'p> G<'p> {
                         self.field_store_seen(off, stored);
                         let esz = self.prog.plain_size(&e).0;
                         self.skip_save = covered || self.unlogged_at(off) || self.presaved(off, n as usize * esz as usize);
-                        if self.scalar_store(code, format!("{}ULL + (u64)({}) * {}ULL", off, k, esz), &v, &format!("c->h->store_plain(c, (u64)({} + {} * {}), {}, {}, &@VAL)", off, k, esz, code, cap), true, off % esz as usize == 0)? { self.skip_save = false; return Ok(()); }
+                        if self.scalar_store(code, format!("{} + (u64)({}) * {}ULL", off.c_u64(), k, esz), &v, &format!("c->h->store_plain(c, (u64)({} + {} * {}), {}, {}, &@VAL)", off.c(), k, esz, code, cap), true, self.rep(off) % esz as usize == 0)? { self.skip_save = false; return Ok(()); }
                         let vv = self.val(v)?;
-                        self.call(&format!("c->h->store_plain(c, (u64)({} + {} * {}), {}, {}, &{})", off, k, esz, code, cap, vv));
+                        self.call(&format!("c->h->store_plain(c, (u64)({} + {} * {}), {}, {}, &{})", off.c(), k, esz, code, cap, vv));
                         self.skip_save = false;
                     }
                     CV::Coll(c, inst) => {
@@ -438,7 +438,7 @@ impl<'p> G<'p> {
                         if let CV::PlainStr(off) = self.expr(arr, env, None)? {
                             if self.str_lens.contains_key(&off) { continue; }
                             let t = self.tmp("sl");
-                            self.line(&format!("i64 {} = (i64)LD_U32({}, 0);", t, off));
+                            self.line(&format!("i64 {} = (i64)LD_U32({}, 0);", t, off.c()));
                             self.str_lens.insert(off, t);
                             cached.push(off);
                         }
@@ -533,7 +533,7 @@ impl<'p> G<'p> {
                         let CKind::Arr(_, len) = col.kind else { unreachable!() };
                         (format!("{}ULL + (u64)({}) * {}ULL", col.off, idx, col.kind.size()), col.kind.size() / len, len)
                     }
-                    CV::PlainArr(off, e, len) => { self.may_write_plain(off)?; unlogged_plain = self.unlogged_at(off); (format!("{}ULL", off), self.prog.plain_size(&e).0, len) }
+                    CV::PlainArr(off, e, len) => { self.may_write_plain(off)?; unlogged_plain = self.unlogged_at(off); (off.c_u64(), self.prog.plain_size(&e).0, len) }
                     _ => return no("`move` works on a fixed array"),
                 };
                 self.line(&format!("if (UNLIKELY({f} < 0 || {f} > {len}LL || {t2} < 0 || {t2} > {len}LL || {n} < 0 || {n} > {len}LL || {f} + {n} > {len}LL || {t2} + {n} > {len}LL)) FAIL(400, \"move out of range\", 17);"));
@@ -551,20 +551,20 @@ impl<'p> G<'p> {
                 let (f, t2, n) = (pos(self, from, env)?, pos(self, to, env)?, pos(self, count, env)?);
                 let (CV::PlainArr(doff, de, dlen), CV::PlainArr(soff, se, slen)) = (&dv, &sv) else { return no("`copy_from` copies between two fixed arrays of plain state: `dst.copy_from(src, from, to, count)`") };
                 self.may_write_plain(*doff)?;
-                let from_src = FIELD_RANGES.with(|fr| fr.borrow().0.get(soff).copied());
+                let from_src = self.field_range(*soff);
                 self.field_store_seen(*doff, from_src);
                 let (desz, sesz) = (self.prog.plain_size(de).0, self.prog.plain_size(se).0);
                 if desz != sesz { return no("`copy_from` copies between arrays of the same element type"); }
                 self.line(&format!("if (UNLIKELY({f} < 0 || {f} > {slen}LL || {t2} < 0 || {t2} > {dlen}LL || {n} < 0 || {n} > {slen}LL || {f} + {n} > {slen}LL || {t2} + {n} > {dlen}LL)) FAIL(400, \"copy out of range\", 17);"));
                 // a logged destination first saves the lines it is about to overwrite (an `unlogged` one is scratch the program rebuilds, nothing to restore)
                 if !self.unlogged_at(*doff) {
-                    let (lo, hi) = (format!("({doff}ULL + (u64)({t2}) * {desz}ULL)"), format!("({doff}ULL + (u64)({t2} + {n}) * {desz}ULL)"));
+                    let (lo, hi) = (format!("({} + (u64)({t2}) * {desz}ULL)", doff.c_u64()), format!("({} + (u64)({t2} + {n}) * {desz}ULL)", doff.c_u64()));
                     self.open(&format!("if ({n} > 0) for (u64 l_ = {lo} >> 6; l_ <= ({hi} - 1) >> 6; l_++) {{"));
                     self.line("SAVE_(l_ << 6, 64);");
                     self.close("}");
                 }
                 // two different arrays never overlap: a plain copy
-                self.line(&format!("COPY_({doff}ULL + (u64)({t2}) * {desz}ULL, {soff}ULL + (u64)({f}) * {desz}ULL, (u64)({n}) * {desz}ULL);"));
+                self.line(&format!("COPY_({} + (u64)({t2}) * {desz}ULL, {} + (u64)({f}) * {desz}ULL, (u64)({n}) * {desz}ULL);", doff.c_u64(), soff.c_u64()));
             }
             Stmt::Sort(arr, from, count, scratch) => {
                 let av = self.expr(arr, env, None)?;
@@ -578,10 +578,10 @@ impl<'p> G<'p> {
                 self.may_write_plain(*aoff)?;
                 self.may_write_plain(*toff)?;
                 // the values only move: the array keeps what it was assumed to hold; the scratch array is given a copy of them
-                let held = FIELD_RANGES.with(|fr| fr.borrow().0.get(aoff).copied());
+                let held = self.field_range(*aoff);
                 self.field_store_seen(*toff, held);
                 self.line(&format!("if (UNLIKELY({f} < 0 || {f} > {alen}LL || {n} < 0 || {n} > {alen}LL || {f} + {n} > {alen}LL || {n} > {tlen}LL)) FAIL(400, \"sort out of range\", 17);"));
-                self.call(&format!("c->h->sort_elems(c, {}ULL, {}, {}, {}, {}ULL)", aoff, code, f, n, toff));
+                self.call(&format!("c->h->sort_elems(c, {}, {}, {}, {}, {})", aoff.c_u64(), code, f, n, toff.c_u64()));
             }
             Stmt::Fill(arr, from, count, value) => {
                 let av = self.expr(arr, env, None)?;
@@ -599,7 +599,7 @@ impl<'p> G<'p> {
                         self.may_write_plain(off)?;
                         let stored = match &v { CV::Int(x) => self.interval(x), _ => None };
                         self.field_store_seen(off, stored);
-                        (format!("{}ULL", off), plain_code(&e).map_or(0, |x| x.0), len, 1)
+                        (off.c_u64(), plain_code(&e).map_or(0, |x| x.0), len, 1)
                     }
                     _ => return no("`fill` works on a fixed array"),
                 };

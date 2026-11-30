@@ -426,7 +426,7 @@ impl<'p> G<'p> {
         if bi == B::Len {
             match a.first() {
                 Some(CV::StateStr(c, idx, ci)) => return Ok(CV::Int(format!("(i64)LD_U32({}, {})", self.prog.colls[*c].cols[*ci].off, idx))),
-                Some(CV::PlainStr(off)) => return Ok(CV::Int(format!("(i64)LD_U32({}, 0)", off))),
+                Some(CV::PlainStr(off)) => return Ok(CV::Int(format!("(i64)LD_U32({}, 0)", off.c()))),
                 Some(CV::Sub(_, _, n)) => return Ok(CV::Int(format!("(i64)({})", n))),
                 Some(CV::Lit(s)) => return Ok(CV::Int(format!("{}LL", s.len()))),
                 Some(CV::Txt(t)) => return Ok(CV::Int(format!("(i64){}.len", t))),
@@ -461,8 +461,8 @@ impl<'p> G<'p> {
                         format!("((u64)({k}) < (u64)LD_U32({lenoff}, {idx}) ? (i64)LD_U8({boff}, (i64)({idx}) * {m} + {k}) : -1LL)")
                     }
                     CV::PlainStr(off) => {
-                        let len = self.str_lens.get(&off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off));
-                        format!("((u64)({k}) < (u64)({len}) ? (i64)LD_U8({}, {k}) : -1LL)", off + 4)
+                        let len = self.str_lens.get(&off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off.c()));
+                        format!("((u64)({k}) < (u64)({len}) ? (i64)LD_U8({}, {k}) : -1LL)", (off + 4).c())
                     }
                     CV::Sub(base, from, count) => {
                         let at = self.sub_bytes_at(&base, &format!("{} + {}", from, k));
@@ -610,7 +610,7 @@ impl<'p> G<'p> {
                         let CKind::Arr(s, len) = col.kind else { unreachable!() };
                         (format!("{}ULL + (u64)({}) * {}ULL", col.off, idx, col.kind.size()), plain_code(&Ty::Scalar(s)).map_or(0, |x| x.0), len)
                     }
-                    CV::PlainArr(off, e, len) => (format!("{}ULL", off), plain_code(&e).map_or(0, |x| x.0), len),
+                    CV::PlainArr(off, e, len) => (off.c_u64(), plain_code(&e).map_or(0, |x| x.0), len),
                     _ => return no("`count_below` works on a fixed array"),
                 };
                 if !(1..=8).contains(&code) { return no("`count_below` works on an array of integers"); }
@@ -708,7 +708,7 @@ impl<'p> G<'p> {
                     }
                     CV::PlainArr(off, e, len) => {
                         if self.prog.plain_size(&e).0 != 1 { return no("`text_from` reads an array of u8"); }
-                        (format!("{}ULL", off), len)
+                        (off.c_u64(), len)
                     }
                     _ => return no("`text_from` reads a fixed array of u8"),
                 };

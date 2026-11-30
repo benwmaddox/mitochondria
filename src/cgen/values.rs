@@ -152,7 +152,8 @@ impl<'p> G<'p> {
         }
     }
     /// Whether the plain text field at `off` is ascii (its struct's field range says so).
-    pub(super) fn plain_ascii(&self, off: usize) -> bool {
+    pub(super) fn plain_ascii(&self, off: At) -> bool {
+        let off = self.rep(off);
         fn walk(p: &Program, s: usize, base: usize, off: usize) -> Option<bool> {
             let sd = &p.structs[s];
             for (k, (_, t)) in sd.fields.iter().enumerate() {
@@ -167,7 +168,7 @@ impl<'p> G<'p> {
     /// The byte offset in state of byte `from` of a text field (a window's base).
     pub(super) fn sub_bytes_at(&self, base: &CV, from: &str) -> String {
         match base {
-            CV::PlainStr(off) => format!("{}ULL + (u64)({})", off + 4, from),
+            CV::PlainStr(off) => format!("{} + (u64)({})", (*off + 4).c_u64(), from),
             CV::StateStr(c, idx, ci) => { let b = &self.prog.colls[*c].cols[*ci + 1]; let CKind::StrBytes(m) = b.kind else { unreachable!() }; format!("{}ULL + (u64)({}) * {}ULL + (u64)({})", b.off, idx, m, from) }
             _ => unreachable!("a window's base is a text field"),
         }
@@ -233,7 +234,7 @@ impl<'p> G<'p> {
     /// The byte offset in state of a text field's length (u32).
     pub(super) fn len_at(&self, base: &CV) -> String {
         match base {
-            CV::PlainStr(off) => format!("{}ULL", off),
+            CV::PlainStr(off) => off.c_u64(),
             CV::StateStr(c, idx, ci) => format!("{}ULL + (u64)({}) * 4ULL", self.prog.colls[*c].cols[*ci].off, idx),
             _ => unreachable!("a text field"),
         }
@@ -241,7 +242,7 @@ impl<'p> G<'p> {
     /// A text field's length now (a C expression).
     pub(super) fn field_len(&self, base: &CV) -> String {
         match base {
-            CV::PlainStr(off) => format!("(i64)LD_U32({}, 0)", off),
+            CV::PlainStr(off) => format!("(i64)LD_U32({}, 0)", off.c()),
             CV::StateStr(c, idx, ci) => format!("(i64)LD_U32({}, {})", self.prog.colls[*c].cols[*ci].off, idx),
             _ => unreachable!("a text field"),
         }
@@ -270,7 +271,7 @@ impl<'p> G<'p> {
         match v {
             CV::Txt(t) => Ok(t),
             CV::Lit(s) => { let t = self.tmp("t"); let off = intern_lit(s.as_bytes()); self.line(&format!("Txt {} = {{ {}, {}, 1 }};", t, off, s.len())); Ok(t) }
-            CV::PlainStr(off) => { let t = self.tmp("t"); self.line(&format!("Txt {};", t)); self.call(&format!("c->h->plain_txt(c, {}, &{})", off, t)); Ok(t) }
+            CV::PlainStr(off) => { let t = self.tmp("t"); self.line(&format!("Txt {};", t)); self.call(&format!("c->h->plain_txt(c, {}, &{})", off.c(), t)); Ok(t) }
             CV::Sub(base, from, count) => {
                 let at = self.sub_bytes_at(&base, &from);
                 let t = self.tmp("t");
@@ -309,7 +310,7 @@ impl<'p> G<'p> {
             Expr::Var(n, VarRes::Global(g)) => {
                 let gl = &self.prog.globals[*g as usize];
                 if let Some(c) = gl.coll { return Ok(CV::Coll(c, "0".into())); }
-                self.plain(gl.off, &gl.ty.clone(), dead).map_err(|_| format!("global `{}` of this kind not compiled yet", n))
+                self.plain(At::fixed(gl.off), &gl.ty.clone(), dead).map_err(|_| format!("global `{}` of this kind not compiled yet", n))
             }
             Expr::Var(n, VarRes::Unbound) => no(format!("`{}` was not bound", n)),
             Expr::Field(base, f) => { let bv = self.expr(base, env, dead)?; self.field(bv, f, dead) }
@@ -349,9 +350,9 @@ impl<'p> G<'p> {
                     CV::PlainArr(off, Ty::Scalar(sc), n) => {
                         let k = self.hold_int(k);
                         if !self.fast_sites.contains(&(&**k_expr as *const Expr)) { self.elem_check(&k, n as u64); }
-                        let v = self.load(&off.to_string(), &k, sc)?;
+                        let v = self.load(&off.c(), &k, sc)?;
                         // every store in the program put a value inside this range there (or none did: the array holds its starting zeros)
-                        let range = FIELD_RANGES.with(|fr| fr.borrow().0.get(&off).copied());
+                        let range = self.field_range(off);
                         Ok(self.with_field_range(v, range))
                     }
                     // a string's bytes are read by index (0..len); strings are never written by index
@@ -379,9 +380,9 @@ impl<'p> G<'p> {
                     // a plain string: its length (u32) then its bytes, read where they are
                     CV::PlainStr(off) => {
                         let k = self.hold_int(k);
-                        let len = self.str_lens.get(&off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off));
+                        let len = self.str_lens.get(&off).cloned().unwrap_or_else(|| format!("(i64)LD_U32({}, 0)", off.c()));
                         if !self.fast_sites.contains(&(&**k_expr as *const Expr)) { self.line(&format!("if (RANGE_({k} < 0 || {k} >= {len})) FAIL(400, \"string index out of range\", 25);")); }
-                        Ok(CV::Int(format!("(i64)LD_U8({}, {})", off + 4, k)))
+                        Ok(CV::Int(format!("(i64)LD_U8({}, {})", (off + 4).c(), k)))
                     }
                     _ => { self.fail(500, "cannot index this value"); Ok(CV::Null) }
                 }
@@ -456,7 +457,8 @@ impl<'p> G<'p> {
         }
     }
     /// The capacity of the plain text field at `off`, found through the state's structs.
-    pub(super) fn plain_str_cap(&self, off: usize) -> Option<usize> {
+    pub(super) fn plain_str_cap(&self, off: At) -> Option<usize> {
+        let off = self.rep(off);
         fn walk(prog: &Program, ty: &Ty, at: usize, off: usize) -> Option<usize> {
             match ty {
                 Ty::Str(m) if at == off => Some(*m as usize),
@@ -467,8 +469,9 @@ impl<'p> G<'p> {
         self.prog.globals.iter().find_map(|g| if g.coll.is_none() { walk(self.prog, &g.ty, g.off, off) } else { None })
     }
     /// Field k of the plain struct sid at `off`: when that is the request struct, its range is one the endpoint must find zeroed.
-    pub(super) fn touch_request(&mut self, off: usize, sid: usize, k: usize) {
+    pub(super) fn touch_request(&mut self, off: At, sid: usize, k: usize) {
         let Some((ro, _)) = self.prog.request else { return };
+        let Some(off) = off.konst() else { return }; // a shared copy's base is never the request struct (see `shareable`)
         if off != ro { return; }
         let (fo, fty) = (self.prog.structs[sid].offs[k], self.prog.structs[sid].fields[k].1.clone());
         let n = self.prog.plain_size(&fty).0;
@@ -476,11 +479,11 @@ impl<'p> G<'p> {
         if !self.rq_touched.contains(&r) { self.rq_touched.push(r); }
     }
     /// A plain (record-style) value at offset `off`.
-    pub(super) fn plain(&mut self, off: usize, t: &Ty, dead: Option<&str>) -> R<CV> {
-        if let (Ty::Scalar(_), Some(target)) = (t, self.prog.id_at(crate::layout::IdAt::Plain(off))) { let v = format!("LD_I64({}, 0)", off); return Ok(self.id_value(target, v)); }
+    pub(super) fn plain(&mut self, off: At, t: &Ty, dead: Option<&str>) -> R<CV> {
+        if let (Ty::Scalar(_), Some(target)) = (t, self.prog.id_at(crate::layout::IdAt::Plain(self.rep(off)))) { let v = format!("LD_I64({}, 0)", off.c()); return Ok(self.id_value(target, v)); }
         Ok(match t {
             Ty::Struct(s) => CV::Plain(*s, off),
-            Ty::Scalar(s) => self.load(&off.to_string(), "0", *s)?,
+            Ty::Scalar(s) => self.load(&off.c(), "0", *s)?,
             Ty::Str(_) => CV::PlainStr(off),
             Ty::Arr(e, n) => CV::PlainArr(off, (**e).clone(), *n),
             _ => return no("a plain value of this kind"),
@@ -520,10 +523,10 @@ impl<'p> G<'p> {
                 let sd = &self.prog.structs[sid];
                 let ty = sd.fields[k].1.clone();
                 let range = sd.ranges[k];
-                if let Ty::Table(..) = ty { let t = self.prog.plain_tables.iter().find(|x| x.0 == off && x.1 == sid && x.2 == f).map(|x| x.3).ok_or("plain table")?; return Ok(CV::Coll(TBASE + t, "0".into())); }
-                if ty.is_coll() { return Ok(CV::Coll(self.prog.plain_coll(off, sid, f).ok_or("plain collection")?, "0".into())); }
+                if let Ty::Table(..) = ty { let off = off.konst().ok_or("a table in a shared struct")?; let t = self.prog.plain_tables.iter().find(|x| x.0 == off && x.1 == sid && x.2 == f).map(|x| x.3).ok_or("plain table")?; return Ok(CV::Coll(TBASE + t, "0".into())); }
+                if ty.is_coll() { return Ok(CV::Coll(self.prog.plain_coll(off.konst().ok_or("a collection in a shared struct")?, sid, f).ok_or("plain collection")?, "0".into())); }
                 let v = self.plain(off + sd.offs[k], &ty, dead)?;
-                let range = range.or_else(|| FIELD_RANGES.with(|fr| fr.borrow().0.get(&(off + sd.offs[k])).copied()));
+                let range = range.or_else(|| self.field_range(off + sd.offs[k]));
                 return Ok(self.with_field_range(v, range));
             }
             CV::Elem(c, idx, p, k) => {

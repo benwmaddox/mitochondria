@@ -264,7 +264,7 @@ impl<'p> G<'p> {
                     return no(format!("`{}` returns a struct, which has to go somewhere: write `target = {}(...);`, `let x = {}(...);` or `var x = {}(...);` (name the middle of a chain: `let t = a.plus(b); world.pos = t.scaled(2.0);`)", f.name, short, short, short));
                 }
                 Some(Some(off)) => Some((sid, off)),
-                Some(None) => { self.prog.value_check(sid)?; let off = self.scratch_alloc(self.prog.structs[sid].size)?; self.scratch_marker(sid, off); Some((sid, off)) }
+                Some(None) => { self.prog.value_check(sid)?; let off = self.scratch_alloc(self.prog.structs[sid].size)?; self.scratch_marker(sid, off); Some((sid, At::fixed(off))) }
             },
             _ => None,
         };

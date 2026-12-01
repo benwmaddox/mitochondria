@@ -359,6 +359,16 @@ state app: A;
         }
     }
 
+    /// `--wasm` reads each constant byte vector from a variable: one for each distinct value; a vector of a computed byte is left as it is.
+    #[test]
+    fn wasm_holds_constant_vectors_in_variables() {
+        let (held, code) = hold_constants("a = VSPLAT16(15LL); b = VSPLAT16(15LL); c = VSPLAT16(v7); d = VTAB16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); e = VSPLAT32(1LL);");
+        assert_eq!(code, "a = mito_vec0; b = mito_vec0; c = VSPLAT16(v7); d = mito_vec1; e = VSPLAT32(1LL);");
+        assert_eq!(held, "V16 mito_vec0 = {15,15,15,15,15,15,15,15,15,15,15,15,15,15,15,15};
+V16 mito_vec1 = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+");
+    }
+
     /// The five searches of a text for a literal are emitted in line for every kind of text: no runtime call (builtins 37 to 39, 44 and
     /// 45), and the body passes the safety profile (no note of a fallback). A needle that is not a literal keeps the call.
     #[test]

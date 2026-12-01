@@ -34,7 +34,7 @@ fn valid(t: string) -> bool {
     let high1 = u8x16(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73);
     let low1 = u8x16(231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203);
     let high2 = u8x16(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1);
-    var errors = edge(t, 0);
+    if edge(t, 0) != 0 { return false; }
     var bad = u8x16(0);
     // the last block starts at or before the end and reaches past it (those bytes read as 0, so a character cut short is an error)
     let last = len(t) / 64;
@@ -55,11 +55,13 @@ fn valid(t: string) -> bool {
                 bad = bad | (pairs ^ (third & 128));
                 j += 16;
             }
+            // an invalid text need not be read to the end
+            if (bad != 0).mask() != 0 { return false; }
         }
         i += 64;
     }
-    if last > 0 { errors = errors | edge(t, last * 64); }
-    return errors == 0 && (bad != 0).mask() == 0;
+    if last > 0 { return edge(t, last * 64) == 0; }
+    return true;
 }
 
 @main

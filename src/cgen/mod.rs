@@ -1077,9 +1077,47 @@ static const unsigned char mito_lits[] = {{ {} }};
     o += &format!("#define MITO_WASM_INPUT {}\n#define MITO_WASM_OUTPUT {}\n#define MITO_WASM_STATE {}\n#define MITO_WASM_PLAIN {}\n#define MITO_WASM_STEPS 100000000\n",
         input_cap, output_cap.max(1), prog.total.max(1), prog.plain_end);
     o += WASM;
-    o += &direct(&crate::scalar::replace(&g.src[PRELUDE.len()..]));
+    let (held, code) = hold_constants(&direct(&crate::scalar::replace(&g.src[PRELUDE.len()..])));
+    o += &held;
+    o += &code;
     o += WASM_MAIN;
     Ok(o)
+}
+
+/// For `--wasm`: each constant byte vector in the code (`VSPLAT16(15LL)`, `VTAB16(..)` of literals) read from a variable instead.
+/// clang writes a constant vector out again at every use, which in Wasm is a 16-byte immediate the engine builds each time; a
+/// variable (not `static` and not `const`, so its value is not assumed) is loaded once before a loop and kept. The variables'
+/// definitions, and the code naming them.
+fn hold_constants(code: &str) -> (String, String) {
+    let (mut held, mut out, mut names): (String, String, Vec<(String, String)>) = Default::default();
+    let mut rest = code;
+    while let Some(at) = [rest.find("VSPLAT16("), rest.find("VTAB16(")].into_iter().flatten().min() {
+        let open = at + rest[at..].find('(').unwrap() + 1;
+        let Some(len) = rest[open..].find(')') else { break };
+        let splat = rest[at..].starts_with("VSPLAT16(");
+        let bytes: Option<Vec<u8>> = rest[open..open + len].split(',').map(|a| a.trim().trim_end_matches("LL").parse().ok()).collect();
+        out += &rest[..at];
+        match bytes {
+            Some(b) if b.len() == if splat { 1 } else { 16 } => {
+                let value = (0..16).map(|k| b[if splat { 0 } else { k }].to_string()).collect::<Vec<_>>().join(",");
+                let name = match names.iter().find(|n| n.0 == value) {
+                    Some(n) => n.1.clone(),
+                    None => {
+                        let name = format!("mito_vec{}", names.len());
+                        held += &format!("V16 {} = {{{}}};
+", name, value);
+                        names.push((value, name.clone()));
+                        name
+                    }
+                };
+                out += &name;
+                rest = &rest[open + len + 1..];
+            }
+            _ => { out += &rest[at..open]; rest = &rest[open..]; } // not all literals: left as it is
+        }
+    }
+    out += rest;
+    (held, out)
 }
 
 /// The HTTP server and `main` (runtime/http.c), for executables.

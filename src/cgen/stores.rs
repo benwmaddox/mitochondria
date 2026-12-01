@@ -9,7 +9,7 @@ impl<'p> G<'p> {
             // strings built in an iteration are dropped at its end unless the body hands one to a variable declared before the loop;
             // the mark and the cut are only emitted for a body whose code can build a string
             let (start, first) = (g.body.len(), g.txt_escapes.len());
-            g.block(body, env)?;
+            g.versioned_round(body, env)?;
             let code = &g.body[start..];
             let builds = ["->lit(", "->plain_txt(", "->arr_txt(", "->builtin(", "->binop(", "->input("].iter().any(|h| code.contains(h))
                 || g.specs.borrow().iter().any(|sp| code.contains(&format!("{}(c", sp.name)));
@@ -24,6 +24,67 @@ impl<'p> G<'p> {
             }
             Ok(())
         })
+    }
+
+    /// One round of a loop's body, in two copies when it loads vectors from a text at a variable (plus or minus constants) that
+    /// the round has not yet assigned: a test at the top of the round asks whether every one of those loads is inside the text, and
+    /// picks the copy that loads without the end tests or the one with them. So a loop over a whole text needs no code of its own for
+    /// the blocks at its ends. Loops inside the fast copy test once before they start (`version_guard`); the checked copy makes no
+    /// further copies of loops inside it.
+    fn versioned_round(&mut self, body: &'p [Stmt], env: &mut Vec<Option<CV>>) -> R<()> {
+        if self.versioned > 0 { return self.block(body, env); } // an outermost loop only
+        const FAR: i64 = 1 << 40; // offsets this far out are left alone, so no bound below overflows
+        let assigned = self.assigned_here(body);
+        // the variable the most loads are at: its slot and, for each load, the text, the index, the offset and the width
+        let mut best: Vec<(&'p Expr, &'p Expr, i64, u32)> = Vec::new();
+        let mut var = 0u32;
+        for slot in 0..env.len() as u32 {
+            if !matches!(env[slot as usize], Some(CV::Int(_))) { continue; }
+            // a `write` parameter names a place that may change under another name: not a variable the round can be tested by
+            if self.wslots.keys().any(|(fr, s)| *fr == self.frame && *s == slot) { continue; }
+            let upto = body.iter().position(|st| assigns_slot(st, slot)).unwrap_or(body.len());
+            let mut sites = Vec::new();
+            for st in &body[..upto] { stmt_sites(st, slot, &assigned, &mut sites); }
+            let loads: Vec<_> = sites.iter().filter(|s| s.load > 0).filter_map(|s| {
+                let c = match s.off { Off::Zero => 0, Off::Plus(Expr::Int(c)) => *c, Off::Minus(Expr::Int(c)) => c.checked_neg()?, _ => return None };
+                if c <= -FAR || c >= FAR { return None; }
+                Some((s.arr, s.idx, c, s.load))
+            }).collect();
+            if loads.len() > best.len() { best = loads; var = slot; }
+        }
+        // the loads whose text is a view held in a local (a `var t: text<cap>` changes in place, so it is left out)
+        let mut texts: Vec<String> = Vec::new();
+        let mut fast = std::collections::HashSet::new();
+        let (mut low, mut ends): (i64, Vec<(String, i64)>) = (0, Vec::new());
+        for (arr, idx, c, width) in best {
+            let CV::Txt(x) = self.expr(arr, env, None)? else { continue };
+            if self.txt_caps.contains_key(&x) { continue; }
+            if !texts.contains(&x) { texts.push(x.clone()); }
+            low = low.max(-c);
+            match ends.iter_mut().find(|e| e.0 == x) { Some(e) => e.1 = e.1.max(c + width as i64), None => ends.push((x, c + width as i64)) }
+            fast.insert(idx as *const Expr);
+        }
+        let Some(CV::Int(v)) = env[var as usize].clone() else { return self.block(body, env) };
+        if fast.is_empty() { return self.block(body, env); }
+        let mut test = format!("{v} >= {low}LL");
+        for (x, end) in &ends { test += &format!(" && {x}.present && {v} <= (i64){x}.len - {}", c_i64(*end)); }
+        let before = self.var_iv.clone();
+        self.versioned += 1;
+        self.open(&format!("if ({}) {{", test));
+        let joined: std::collections::HashSet<*const Expr> = fast.union(&self.fast_sites).copied().collect();
+        let kept = std::mem::replace(&mut self.fast_sites, joined);
+        self.block(body, env)?;
+        self.fast_sites = kept;
+        self.close("}");
+        let after_fast = std::mem::replace(&mut self.var_iv, before);
+        let depth = std::mem::replace(&mut self.versioned, 3);
+        self.open("else {");
+        self.block(body, env)?;
+        self.close("}");
+        self.versioned = depth - 1;
+        // after the round: what both copies agree on
+        self.var_iv = after_fast.iter().filter_map(|(k, a)| self.var_iv.get(k).map(|b| (k.clone(), (a.0.min(b.0), a.1.max(b.1))))).collect();
+        Ok(())
     }
 
     /// Loop versioning. For a range loop (`foreach v in lo..hi`, internally lo up to hi excluded), and for a loop that steps a variable (`while j <= limit` with one
@@ -74,6 +135,8 @@ impl<'p> G<'p> {
                 if !after.is_empty() { plans.push((slot, after, Bound::Counted(&it.coll, hi, step, true))); }
             }
         }
+        // in an outermost loop vector loads are tested round by round instead (`versioned_round`): no guard is set up for them here
+        if self.versioned == 0 { for p in &mut plans { p.1.retain(|s| s.load == 0); } plans.retain(|p| !p.1.is_empty()); }
         if plans.is_empty() { return Ok(None); }
         let guard = self.tmp("fast");
         self.line(&format!("int {} = 1;", guard));
@@ -126,8 +189,9 @@ impl<'p> G<'p> {
             // a loop that writes no state cannot change a text field's length: its reads by index are bounded by the length read here
             let reads_only = !writes(self.api, body, &mut Vec::new());
             for site in sites {
-                // a vector load from a text view: every one of its bytes inside the text, so the copy loads without the end tests.
-                // A `var t: text<cap>` is left out (it changes in place), and so is any text not held in a local.
+                // a vector load from a text view in a loop inside another: one test before the loop that every one of its bytes is inside
+                // the text. A `var t: text<cap>` is
+                // left out (it changes in place), and so is any text not held in a local.
                 let text = if site.load > 0 {
                     match self.expr(site.arr, env, None)? { CV::Txt(x) if !self.txt_caps.contains_key(&x) => Some(x), _ => continue }
                 } else { None };

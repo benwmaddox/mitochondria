@@ -20,6 +20,8 @@ Lane element type is `u8`. Vectors are allowed only in locals, parameters and re
 - A 16-literal constant table: `u8x16(b0, b1, ..., b15)`. Lane k is `bk`. Each literal must be a constant 0..255. Only the 16-lane form has a literal constructor; wider vectors are built from splat, load and arithmetic.
 - `t.load_u8x16(i)`, `t.load_u8x32(i)`, `t.load_u8x64(i)` load N consecutive bytes of text `t` starting at byte `i`. Lane k is byte `i + k`. Lanes whose byte index is `>= t.len` (or `i + k` is negative) are zero. The load never fails. An in-range load is a single unaligned vector load with no runtime call (profile-tested).
 
+A load's end test is dropped in a loop where one test before the loop can show every load inside the text (loop versioning, `version_guard` in src/cgen/stores.rs, as for array indexes): the index is the loop's counter or a variable stepped once a round, plus or minus a value the loop does not change, and the text is a local the loop does not assign (not a `var s: text<N>`). The loop is emitted twice and the tested copy runs when that test fails, so answers do not change and the code grows. Loads before the start or past the end have to be outside such a loop (a head and a tail), as in examples/wasm/validate_utf8.mito.
+
 ## 3. Lane order and masks
 
 - Lane k is byte `i + k` of the source. Lane 0 is the lowest address.

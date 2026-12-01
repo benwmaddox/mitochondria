@@ -1,0 +1,57 @@
+// Is standard input valid UTF-8? The same answer as validate_utf8.mito, one byte at a time, to compare with it.
+//   mito build --wasm examples/wasm/validate_utf8_scalar.mito -o validate_utf8_scalar.wasm --cflag -O3 --cflag -mno-simd128
+// The ranges are Unicode's table of well-formed byte sequences (Table 3-7). A byte past the end reads as -1, which is in none of
+// them, so a character cut short is refused without a test of its own.
+platform cli;
+struct V { n: i64; }
+state v: V;
+
+fn continuation(t: string, i: i64) -> bool {
+    let c = byte_at(t, i);
+    return c >= 128 && c < 192;
+}
+
+fn valid(t: string) -> bool {
+    let n = len(t);
+    var i = 0;
+    while i < n {
+        let c = byte_at(t, i);
+        if c < 128 {
+            i += 1;
+        } else {
+            // the first byte says how many follow and which values the second may have
+            var more = 0;
+            var low = 128;
+            var high = 191;
+            if c >= 194 && c <= 223 {
+                more = 1;
+            } else {
+                if c >= 224 && c <= 239 {
+                    more = 2;
+                    if c == 224 { low = 160; }
+                    if c == 237 { high = 159; }
+                } else {
+                    if c >= 240 && c <= 244 {
+                        more = 3;
+                        if c == 240 { low = 144; }
+                        if c == 244 { high = 143; }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            let second = byte_at(t, i + 1);
+            if second < low || second > high { return false; }
+            if more >= 2 && !continuation(t, i + 2) { return false; }
+            if more == 3 && !continuation(t, i + 3) { return false; }
+            i += more + 1;
+        }
+    }
+    return true;
+}
+
+@main
+fn main(body: utf8<0..524288> from stdin) -> Response<text> {
+    if valid(body) { return ok("true"); }
+    return ok("false");
+}

@@ -296,6 +296,8 @@ impl<'p> G<'p> {
                     _ => {
                         let mut a = Vec::new();
                         for x in args { a.push(self.expr(x, env, dead)?); }
+                        // a vector load a versioned loop's guard proved inside its text
+                        self.unchecked_load = matches!(bi, B::Simd(_)) && args.len() == 2 && self.fast_sites.contains(&(&args[1] as *const Expr));
                         self.builtin(bi, n, args, a, lit, int_out, txt_out, val_out)
                     }
                 }

@@ -33,6 +33,8 @@ VI_ V64 vcat32_(V32 a, V32 b) { return __builtin_shufflevector(a, b, 0, 1, 2, 3,
 VI_ i64 vmask16_(V16 v) {
 #if defined(__SSE2__)
     return (i64)(u32)_mm_movemask_epi8((__m128i)v);
+#elif defined(__wasm_simd128__)
+    return (i64)(u32)__builtin_wasm_bitmask_i8x16((__attribute__((vector_size(16))) signed char)v);
 #else
     i64 m = 0; for (int k = 0; k < 16; k++) m |= (i64)(v[k] >> 7) << k; return m;
 #endif
@@ -48,6 +50,10 @@ VI_ i64 vmask64_(V64 v) { return (i64)((u64)vmask32_(vlo64_(v)) | (u64)vmask32_(
 VI_ V16 vlook16_(V16 t, V16 i) {
 #if defined(__SSSE3__)
     return (V16)_mm_shuffle_epi8((__m128i)t, (__m128i)i);
+#elif defined(__wasm_simd128__)
+    /* swizzle gives 0 for any index of 16 or more; masked with 0x8F, only an index of 128 or more is */
+    typedef __attribute__((vector_size(16))) signed char S16;
+    return (V16)__builtin_wasm_swizzle_i8x16((S16)t, (S16)(i & (u8)0x8F));
 #else
     V16 r; for (int k = 0; k < 16; k++) r[k] = (i[k] & 0x80) ? 0 : t[i[k] & 15]; return r;
 #endif
@@ -61,9 +67,35 @@ VI_ V32 vlook32_(V16 t, V32 i) {
 }
 VI_ V64 vlook64_(V16 t, V64 i) { return vcat32_(vlook32_(t, vlo64_(i)), vlook32_(t, vhi64_(i))); }
 #define VLDSLOW_(T, N) static __attribute__((noinline)) T vld##N##s_(const u8 *p, u64 n, i64 i) { T v = (T){0}; for (int k = 0; k < N; k++) { i64 j = i + k; if (j >= 0 && (u64)j < n) v[k] = p[j]; } return v; }
-VLDSLOW_(V16, 16) VLDSLOW_(V32, 32) VLDSLOW_(V64, 64)
+#if defined(__wasm_simd128__)
+/* a load that reaches outside the text, without a lane-by-lane loop: 16 bytes inside the text, shifted into place by a swizzle (any index of 16 or more gives 0,
+   as do the lanes before the start, whose index wraps to 240 or more); a text shorter than 16 bytes is copied into zeros */
+static __attribute__((noinline)) V16 vld16s_(const u8 *p, u64 n, i64 i) {
+    V16 v = (V16){0};
+    if (i <= -16 || (i >= 0 && (u64)i >= n)) return v; /* wholly outside: the shift below would wrap */
+    if (n >= 16) {
+        i64 c = i < 0 ? 0 : (u64)i > n - 16 ? (i64)(n - 16) : i;
+        V16 w; __builtin_memcpy(&w, p + c, 16);
+        V16 at = (V16){0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15} + (u8)(i - c);
+        typedef __attribute__((vector_size(16))) signed char S16;
+        return (V16)__builtin_wasm_swizzle_i8x16((S16)w, (S16)at);
+    }
+    i64 from = i < 0 ? 0 : i, to = i + 16 < (i64)n ? i + 16 : (i64)n;
+    if (to > from) __builtin_memcpy((u8 *)&v + (from - i), p + from, (__SIZE_TYPE__)(to - from));
+    return v;
+}
+#else
+VLDSLOW_(V16, 16)
+#endif
+VLDSLOW_(V32, 32) VLDSLOW_(V64, 64)
 #define VLD_(T, N) VI_ T vld##N##_(const u8 *p, u64 n, i64 i) { if (__builtin_expect((u64)i <= n && n - (u64)i >= N, 1)) { T v; __builtin_memcpy(&v, p + i, N); return v; } return vld##N##s_(p, n, i); }
 VLD_(V16, 16) VLD_(V32, 32) VLD_(V64, 64)
+/* a load a loop's guard proved inside the text (stores.rs, version_guard): the bytes alone */
+#define VLDU_(T, N) VI_ T vld##N##u_(const u8 *p, i64 i) { T v; __builtin_memcpy(&v, p + i, N); return v; }
+VLDU_(V16, 16) VLDU_(V32, 32) VLDU_(V64, 64)
+#define VLD16U(p, n, i) vld16u_((p), (i64)(i))
+#define VLD32U(p, n, i) vld32u_((p), (i64)(i))
+#define VLD64U(p, n, i) vld64u_((p), (i64)(i))
 VI_ i64 vpopcount_(i64 x) { return __builtin_popcountll((u64)x); }
 VI_ i64 vtzcnt_(i64 x) { return x ? __builtin_ctzll((u64)x) : 64; }
 VI_ i64 vlzcnt_(i64 x) { return x ? __builtin_clzll((u64)x) : 64; }
@@ -138,6 +170,10 @@ static i64 vmask##N##_(V##N v) { u64 m = 0; int k; for (k = 0; k < N; k++) m |= 
 static V##N vlook##N##_(V16 t, V##N i) { int k; for (k = 0; k < N; k++) i.l[k] = (i.l[k] & 0x80) ? 0 : t.l[i.l[k] & 15]; return i; } \
 static V##N vld##N##_(const u8 *p, u64 n, i64 i) { V##N v; int k; for (k = 0; k < N; k++) { i64 j = i + k; v.l[k] = j >= 0 && (u64)j < n ? p[j] : 0; } return v; }
 VDEF_(16) VDEF_(32) VDEF_(64)
+/* a guarded load is the checked one here */
+#define VLD16U(p, n, i) VLD16(p, n, i)
+#define VLD32U(p, n, i) VLD32(p, n, i)
+#define VLD64U(p, n, i) VLD64(p, n, i)
 static i64 vpopcount_(i64 x) { u64 y = (u64)x; i64 n = 0; while (y) { y &= y - 1; n++; } return n; }
 static i64 vtzcnt_(i64 x) { u64 y = (u64)x; i64 n = 0; if (!y) return 64; while (!(y & 1)) { y >>= 1; n++; } return n; }
 static i64 vlzcnt_(i64 x) { u64 y = (u64)x; i64 n = 0; if (!y) return 64; while (!(y >> 63)) { y <<= 1; n++; } return n; }
@@ -161,7 +197,7 @@ static i64 vpxor_(i64 x) { u64 y = (u64)x; y ^= y << 1; y ^= y << 2; y ^= y << 4
 /// The names generated code may call for vectors (the safety profile's list): each is a macro of `VEC_C`.
 pub const VEC_CALLS: &[&str] = &["VSPLAT16", "VSPLAT32", "VSPLAT64", "VTAB16", "VAND16", "VAND32", "VAND64", "VOR16", "VOR32", "VOR64", "VXOR16", "VXOR32", "VXOR64",
     "VADD16", "VADD32", "VADD64", "VSUB16", "VSUB32", "VSUB64", "VEQ16", "VEQ32", "VEQ64", "VNE16", "VNE32", "VNE64", "VLT16", "VLT32", "VLT64", "VLE16", "VLE32", "VLE64",
-    "VGT16", "VGT32", "VGT64", "VGE16", "VGE32", "VGE64", "VSHR16", "VSHR32", "VSHR64", "VLANE16", "VLANE32", "VLANE64", "VLD16", "VLD32", "VLD64", "VMASK16", "VMASK32", "VMASK64",
+    "VGT16", "VGT32", "VGT64", "VGE16", "VGE32", "VGE64", "VSHR16", "VSHR32", "VSHR64", "VLANE16", "VLANE32", "VLANE64", "VLD16", "VLD32", "VLD64", "VLD16U", "VLD32U", "VLD64U", "VMASK16", "VMASK32", "VMASK64",
     "VLOOK16", "VLOOK32", "VLOOK64", "VPOPCNT", "VTZCNT", "VLZCNT", "VPXOR"];
 
 /// A vector type's name in the language, for errors.
@@ -223,6 +259,8 @@ impl<'p> G<'p> {
     /// The vector built-in `SIMD[code]` of `a` (arity is checked here).
     pub(super) fn simd_builtin(&mut self, code: u8, a: &[CV]) -> R<CV> {
         let name = crate::lang::SIMD[code as usize].0;
+        // taken here whatever the built-in, so what one call was given never reaches a later one
+        let guarded = std::mem::take(&mut self.unchecked_load);
         let arity = |k: usize| if a.len() == k { Ok(()) } else { no(format!("`{}` takes {} argument{}, given {}", name, k, if k == 1 { "" } else { "s" }, a.len())) };
         let int_of = |v: &CV| -> R<String> { match v { CV::Int(x) => Ok(x.clone()), _ => no(format!("`{}` takes an integer", name)) } };
         match name {
@@ -263,7 +301,8 @@ impl<'p> G<'p> {
                     CV::Sub(base, from, count) => (format!("BP_({})", self.sub_bytes_at(base, from)), count.clone()),
                     _ => return no(format!("`t.{}(i)` loads from a text", name)),
                 };
-                Ok(self.hold_vec(n, format!("VLD{}({}, {}, {})", n, p, len, i)))
+                let unchecked = if guarded && matches!(a[0], CV::Txt(_)) { "U" } else { "" };
+                Ok(self.hold_vec(n, format!("VLD{}{}({}, {}, {})", n, unchecked, p, len, i)))
             }
             "mask" => {
                 arity(1)?;

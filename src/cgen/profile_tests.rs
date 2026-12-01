@@ -313,6 +313,45 @@ state app: A;
         assert!(!uses_vectors(&gen("return ok({ v: app.n });")));
     }
 
+    /// Loop versioning takes the end tests off a vector load only where one test before the loop can show every load inside the text:
+    /// the index is the loop's counter or a variable it steps (plus or minus what it does not change) and the text does not change.
+    #[test]
+    fn a_versioned_loop_loads_from_a_text_without_end_tests() {
+        let gen = |body: &str| {
+            let src = format!("struct A {{ n: i64; }}
+state app: A;
+@post(\"/t\") fn t(x: utf8<200>, y: utf8<200>, from: i64, to: i64) -> Response<{{ v: i64 }}> {{ {} return ok({{ v: m }}); }}
+", body);
+            let (state, api) = crate::source::load(&src).unwrap();
+            let prog = Program::parse(&state).unwrap();
+            let mut api = crate::lang::parse(&api).unwrap();
+            crate::lang::bind(&mut api, &|n| prog.global(n)).unwrap();
+            let g = generate(&prog, &api);
+            assert!(g.notes.is_empty(), "{:?}", g.notes);
+            g.src[g.src.find("int ep0(Ctx").unwrap()..].to_string()
+        };
+        for body in [
+            "var m = 0; foreach k in from..to { m += x.load_u8x16(k).mask(); }",
+            "var m = 0; foreach k in from..to { m += x.load_u8x32(k + 16).mask() + x.load_u8x16(k - 1).mask(); }",
+            "var m = 0; var i = from; foreach k in from..to { m += x.load_u8x64(i).mask(); i += 64; }",
+        ] {
+            let c = gen(body);
+            assert!(c.contains("VLD16U(") || c.contains("VLD32U(") || c.contains("VLD64U("), "{}: {}", body, c);
+            assert!(c.contains("VLD16(") || c.contains("VLD32(") || c.contains("VLD64("), "the tested copy stays: {}", body);
+        }
+        for body in [
+            "var m = x.load_u8x16(from).mask();",
+            "var m = 0; foreach k in from..to { m += x.load_u8x16(k * 16).mask(); }",
+            "var m = 0; var s: text<200> = x; foreach k in from..to { m += s.load_u8x16(k).mask(); s = y; }",
+            "var m = 0; var s: text<200> = x; foreach k in from..to { m += s.load_u8x16(k).mask(); }",
+            "var m = 0; var i = from; foreach k in from..to { m += x.load_u8x16(i).mask(); i += m; }",
+            "var m = 0; foreach k in from..to { var j = k; m += x.load_u8x16(j).mask(); }",
+        ] {
+            let c = gen(body);
+            assert!(!c.contains("VLD16U("), "{}: {}", body, c);
+        }
+    }
+
     /// The five searches of a text for a literal are emitted in line for every kind of text: no runtime call (builtins 37 to 39, 44 and
     /// 45), and the body passes the safety profile (no note of a fallback). A needle that is not a literal keeps the call.
     #[test]

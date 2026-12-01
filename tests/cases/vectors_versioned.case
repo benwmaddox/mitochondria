@@ -1,0 +1,73 @@
+// loop versioning of vector loads (cgen/stores.rs, version_guard): a loop whose loads all stay inside the text takes the copy without
+// the end tests, any other takes the tested one. `fast` is what the vector loop counts, `slow` the same counted byte by byte: equal for
+// every start and length, inside, straddling either end and wholly outside. Every backend must give the same answers.
+--- program
+struct App { n: i64; }
+state app: App;
+
+fn quote_at(t: string, i: i64) -> i64 {
+    if byte_at(t, i) == 34 { return 1; }
+    return 0;
+}
+fn block(t: string, at: i64) -> i64 {
+    var n = 0;
+    foreach k in 0..15 { n += quote_at(t, at + k); }
+    return n;
+}
+@post("/stepped")
+fn stepped(t: utf8<0..200>, from: i64 in -100..300, rounds: i64 in 0..12) -> Response<{ fast: i64, slow: i64 }> {
+    var i = from;
+    var fast = 0;
+    foreach k in 1..rounds {
+        fast += (t.load_u8x16(i) == 34).mask().popcount() + (t.load_u8x16(i - 3) == 34).mask().popcount() + (t.load_u8x16(i + 16) == 34).mask().popcount();
+        i += 16;
+    }
+    var slow = 0;
+    var j = from;
+    foreach k in 1..rounds {
+        slow += block(t, j) + block(t, j - 3) + block(t, j + 16);
+        j += 16;
+    }
+    return ok({ fast: fast, slow: slow });
+}
+@post("/counted")
+fn counted(t: utf8<0..200>, from: i64 in -100..300, count: i64 in 0..100) -> Response<{ fast: i64, slow: i64 }> {
+    let end = from + count;
+    var fast = 0;
+    foreach k in from..end - 1 { fast += (t.load_u8x16(k) == 34).mask().popcount(); }
+    var slow = 0;
+    foreach k in from..end - 1 { slow += block(t, k); }
+    return ok({ fast: fast, slow: slow });
+}
+--- requests
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "rounds": 0}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "rounds": 3}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "rounds": 5}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -3, "rounds": 0}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -3, "rounds": 3}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -3, "rounds": 5}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "rounds": 0}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "rounds": 3}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "rounds": 5}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 3, "rounds": 0}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 3, "rounds": 3}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 3, "rounds": 5}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 4, "rounds": 0}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 4, "rounds": 3}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 4, "rounds": 5}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 40, "rounds": 0}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 40, "rounds": 3}
+POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 40, "rounds": 5}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "count": 40}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "count": 52}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "count": 90}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "count": 40}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "count": 52}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "count": 90}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 3, "count": 40}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 3, "count": 52}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 3, "count": 90}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 30, "count": 40}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 30, "count": 52}
+POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 30, "count": 90}
+POST /stepped {"t": "", "from": 0, "rounds": 5}

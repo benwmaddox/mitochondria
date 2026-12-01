@@ -1,0 +1,33 @@
+POST /stepped -> 200 {"fast":0,"slow":0}
+POST /stepped -> 200 {"fast":18,"slow":18}
+POST /stepped -> 200 {"fast":35,"slow":35}
+POST /stepped -> 200 {"fast":0,"slow":0}
+POST /stepped -> 200 {"fast":24,"slow":24}
+POST /stepped -> 200 {"fast":36,"slow":36}
+POST /stepped -> 200 {"fast":0,"slow":0}
+POST /stepped -> 200 {"fast":25,"slow":25}
+POST /stepped -> 200 {"fast":35,"slow":35}
+POST /stepped -> 200 {"fast":0,"slow":0}
+POST /stepped -> 200 {"fast":26,"slow":26}
+POST /stepped -> 200 {"fast":34,"slow":34}
+POST /stepped -> 200 {"fast":0,"slow":0}
+POST /stepped -> 200 {"fast":26,"slow":26}
+POST /stepped -> 200 {"fast":34,"slow":34}
+POST /stepped -> 200 {"fast":0,"slow":0}
+POST /stepped -> 200 {"fast":15,"slow":15}
+POST /stepped -> 200 {"fast":15,"slow":15}
+POST /counted -> 200 {"fast":84,"slow":84}
+POST /counted -> 200 {"fast":112,"slow":112}
+POST /counted -> 200 {"fast":208,"slow":208}
+POST /counted -> 200 {"fast":103,"slow":103}
+POST /counted -> 200 {"fast":144,"slow":144}
+POST /counted -> 200 {"fast":174,"slow":174}
+POST /counted -> 200 {"fast":103,"slow":103}
+POST /counted -> 200 {"fast":140,"slow":140}
+POST /counted -> 200 {"fast":163,"slow":163}
+POST /counted -> 200 {"fast":101,"slow":101}
+POST /counted -> 200 {"fast":101,"slow":101}
+POST /counted -> 200 {"fast":101,"slow":101}
+POST /stepped -> 200 {"fast":0,"slow":0}
+state <plain values> 8
+memory reserved=4096 committed=4096 live=8

@@ -31,6 +31,8 @@ A program is one `.mito` file: a program, or a system of workers (a file holding
   build  <program> [-o app.exe] [--tcc] [--cpu level]
                                     an executable serving HTTP (clang -O3; --tcc builds in milliseconds, unoptimized;
                                     --cpu: baseline, x86-64-v2, x86-64-v3 (AVX2) or native)
+  build  --wasm <program> [-o x.wasm] [--wasm-output N]
+                                    a command-line program as a WebAssembly module: no imports, fixed memory, input from stdin
   run    <program> [--clang] [-- args]   serve, for a command-line program (`@main`): what follows `--` is its command line, stdin and stdout are yours
   serve  <program> [--clang] [--watch] [executable options]
                                     build with TinyCC (or clang) and run it at once; --watch rebuilds and restarts
@@ -241,7 +243,36 @@ fn compile(f: &str, text: &str, system: bool) -> Result<(Vec<String>, String), S
 }
 
 /// `build <program> [-o app.exe] [--tcc] [--cpu L] [--cflag X]`
+/// `build --wasm <program> [-o out.wasm] [--wasm-output N] [--cflag X]`: a command-line program as a WebAssembly module (runtime/wasm.c).
+fn build_wasm(args: &[String]) {
+    // an option this build does not take is refused, never ignored
+    if let Some(a) = ["--tcc", "--cpu"].iter().find(|o| args.iter().any(|a| a == *o)) { die(format!("--wasm and {} together: drop {}", a, a)); }
+    let value = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).cloned().unwrap_or_else(|| die(format!("{} needs a value", name))));
+    let output: u32 = value("--wasm-output").map_or(4096, |v| v.parse().unwrap_or_else(|_| die(format!("--wasm-output takes a number of bytes, given {}", v))));
+    let cflags: Vec<String> = args.windows(2).filter(|w| w[0] == "--cflag").map(|w| w[1].clone()).collect();
+    let cflags: Vec<&str> = cflags.iter().map(|s| s.as_str()).collect();
+    let mut files: Vec<&String> = Vec::new();
+    let mut k = 0;
+    while k < args.len() {
+        match args[k].as_str() { "-o" | "--wasm-output" | "--cflag" => k += 1, "--wasm" => {} _ => files.push(&args[k]) }
+        k += 1;
+    }
+    let [file] = &files[..] else { die("build --wasm takes one program".into()) };
+    let (f, text, system) = read_program(&[*file]);
+    if system { die("--wasm does not build a system of workers".into()); }
+    let name = std::path::Path::new(&f).file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+    let (state, code) = source::load(&text).unwrap_or_else(|e| die(report(&name, &text, &e)));
+    let prog = layout::Program::parse(&state).unwrap_or_else(|e| die(report(&name, &text, &e)));
+    let a = cgen::check(&prog, &code).unwrap_or_else(|e| die(report(&name, &text, &e)));
+    let unit = cgen::program_wasm_c(&prog, &a, Some((&name, &code)), output).unwrap_or_else(|e| die(e));
+    let out = std::path::PathBuf::from(value("-o").unwrap_or_else(|| format!("{}.wasm", name.trim_end_matches(".mito"))));
+    let pages = build::wasm(&unit, &out, &cflags).unwrap_or_else(|e| die(e));
+    let bytes = std::fs::metadata(&out).map_or(0, |m| m.len());
+    println!("built {} ({} bytes, {} memory pages)", out.display(), bytes, pages);
+}
+
 fn build_exe(args: &[String]) {
+    if args.iter().any(|a| a == "--wasm") { return build_wasm(args); }
     let out = args.iter().position(|a| a == "-o").and_then(|i| args.get(i + 1)).cloned();
     let (units, name) = program(&inputs(args));
     let out = std::path::PathBuf::from(out.unwrap_or_else(|| format!("{}{}", name, std::env::consts::EXE_SUFFIX)));

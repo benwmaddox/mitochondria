@@ -126,11 +126,19 @@ impl<'p> G<'p> {
             // a loop that writes no state cannot change a text field's length: its reads by index are bounded by the length read here
             let reads_only = !writes(self.api, body, &mut Vec::new());
             for site in sites {
-                let (off, n, esz) = match self.expr(site.arr, env, None)? {
+                // a vector load from a text view: every one of its bytes inside the text, so the copy loads without the end tests.
+                // A `var t: text<cap>` is left out (it changes in place), and so is any text not held in a local.
+                let text = if site.load > 0 {
+                    match self.expr(site.arr, env, None)? { CV::Txt(x) if !self.txt_caps.contains_key(&x) => Some(x), _ => continue }
+                } else { None };
+                let (off, n, esz) = if let Some(x) = &text {
+                    (At::fixed(0), format!("((i64){x}.len - {}LL)", site.load - 1), 1)
+                } else { match self.expr(site.arr, env, None)? {
                     CV::PlainArr(off, e, n) => (off, format!("{}LL", n), self.prog.plain_size(&e).0),
                     CV::PlainStr(off) if reads_only && !site.store => (off + 4, format!("(i64)LD_U32({}, 0)", off.c()), 1),
                     _ => continue,
-                };
+                } };
+                if let Some(x) = &text { self.line(&format!("if (!{x}.present) {guard} = 0;")); }
                 let (smin, smax) = match site.off {
                     Off::Zero => (vmin.clone(), vmax.clone()),
                     Off::Plus(c) | Off::Minus(c) | Off::From(c) => {

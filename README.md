@@ -54,6 +54,7 @@ mito build examples/jx/jx.mito -o jx                                         # a
 | [examples/todomvc](examples/todomvc) | web | server-rendered pages, tables in SQLite, the answer cache |
 | [examples/notes](examples/notes) | web | a multi-file app on tables: accounts, per-user notes, search |
 | [examples/jx](examples/jx) | cli | a small jq in three files |
+| [examples/wasm](examples/wasm) | cli | a UTF-8 validator built as a WebAssembly module (`mito build --wasm`) |
 | [examples/regex](examples/regex) | web | regular expressions as generated code: patterns become plain functions, with captures as windows |
 | [examples/vectors](examples/vectors) | cli | byte vectors: counts the quotes in standard input 64 bytes at a time, or one byte at a time to compare |
 | [examples/world](examples/world) | game | an open world to walk through, painted in broad brush strokes by one fragment shader |

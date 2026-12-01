@@ -1,0 +1,69 @@
+// Is standard input valid UTF-8? Answers `true` or `false` (calculated.world's validate_utf8).
+//   mito build --wasm examples/wasm/validate_utf8.mito -o validate_utf8.wasm
+// 16 bytes at a time with three table lookups (Keiser and Lemire, "Validating UTF-8 In Less Than One Instruction Per Byte"):
+// each bit of a table's answer is one kind of error, and a byte pair is wrong where all three agree on a bit.
+// The text is read 64 bytes at a time. Its first and last blocks reach outside it, so they are checked apart: in the loop over
+// the ones between, the compiler tests once that every load is inside the text and then loads without testing each one.
+platform cli;
+struct V { n: i64; }
+state v: V;
+
+// The errors in the 64 bytes at `at`, any of which may be outside the text (those read as 0).
+fn edge(t: string, at: i64) -> i64 {
+    let high1 = u8x16(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73);
+    let low1 = u8x16(231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203);
+    let high2 = u8x16(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1);
+    // nothing to check in 64 ASCII bytes after 3 ASCII bytes
+    let ascii = t.load_u8x16(at) | t.load_u8x16(at + 16) | t.load_u8x16(at + 32) | t.load_u8x16(at + 48);
+    if ascii.mask() == 0 && t.load_u8x16(at - 16).mask() >> 13 == 0 { return 0; }
+    var bad = u8x16(0);
+    var j = at;
+    foreach n in 0..3 {
+        let cur = t.load_u8x16(j);
+        let prev1 = t.load_u8x16(j - 1);
+        let pairs = high1.lookup(prev1 >> 4) & low1.lookup(prev1 & 15) & high2.lookup(cur >> 4);
+        // the third byte of a 3-byte character and the third and fourth of a 4-byte one must be continuations
+        let third = (t.load_u8x16(j - 2) >= 224) | (t.load_u8x16(j - 3) >= 240);
+        bad = bad | (pairs ^ (third & 128));
+        j += 16;
+    }
+    return (bad != 0).mask();
+}
+
+fn valid(t: string) -> bool {
+    let high1 = u8x16(2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73);
+    let low1 = u8x16(231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203);
+    let high2 = u8x16(1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1);
+    var errors = edge(t, 0);
+    var bad = u8x16(0);
+    // the last block starts at or before the end and reaches past it (those bytes read as 0, so a character cut short is an error)
+    let last = len(t) / 64;
+    var i = 64;
+    foreach k in 1..last - 1 {
+        let a = t.load_u8x16(i);
+        let b = t.load_u8x16(i + 16);
+        let c = t.load_u8x16(i + 32);
+        let d = t.load_u8x16(i + 48);
+        // nothing to check in 64 ASCII bytes after 3 ASCII bytes
+        if (a | b | c | d).mask() != 0 || t.load_u8x16(i - 16).mask() >> 13 != 0 {
+            var j = i;
+            foreach n in 0..3 {
+                let cur = t.load_u8x16(j);
+                let prev1 = t.load_u8x16(j - 1);
+                let pairs = high1.lookup(prev1 >> 4) & low1.lookup(prev1 & 15) & high2.lookup(cur >> 4);
+                let third = (t.load_u8x16(j - 2) >= 224) | (t.load_u8x16(j - 3) >= 240);
+                bad = bad | (pairs ^ (third & 128));
+                j += 16;
+            }
+        }
+        i += 64;
+    }
+    if last > 0 { errors = errors | edge(t, last * 64); }
+    return errors == 0 && (bad != 0).mask() == 0;
+}
+
+@main
+fn main(body: utf8<0..524288> from stdin) -> Response<text> {
+    if valid(body) { return ok("true"); }
+    return ok("false");
+}

@@ -857,6 +857,7 @@ struct G<'p> {
     u32_vars: std::collections::HashSet<String>, // `var`s kept in a `u32` of the C (their range fits 0..2^32-1); read as `(i64)name`
     rest: &'p [Stmt], // set by block_inner for the statement it compiles: the statements after it in its block
     var_names: std::collections::HashSet<String>, // the C names of `var`s: a `let` of one must copy it
+    unchecked_load: bool, // the vector load being emitted is one a versioned loop's guard proved inside its text
     fast_sites: std::collections::HashSet<*const Expr>, // array indexes a versioned loop's guard proved in range (their stores' ranges already saved)
     versioned: u32, // how many versioned loops enclose the code being generated (each doubles its body; at most 3 deep)
     loop_hint: Option<(i64, i64)>, // the next range loop's counter interval, proven by a versioning guard (its fast copy)
@@ -1035,6 +1036,49 @@ static const unsigned char mito_lits[] = {{ {} }};
     if g.src.contains("builtin(c, 59,") || g.src.contains("builtin(c, 60,") { o += "#define MITO_UNICASE 1\n"; o += UNICASE; }
     o += RUNTIME;
     o += &direct(&crate::scalar::replace(&g.src[PRELUDE.len()..]));
+    Ok(o)
+}
+
+/// The WebAssembly driver (runtime/wasm.c), and its exports, which follow the endpoint.
+pub const WASM: &str = include_str!("../../runtime/wasm.c");
+pub const WASM_MAIN: &str = include_str!("../../runtime/wasm_main.c");
+/// The largest fixed memory `--wasm` allows for the input, the answer or the state.
+const WASM_AREA_MAX: i64 = 8 << 20;
+
+/// A command-line program as one C unit for `mito build --wasm`: the endpoint and runtime/wasm.c instead of the C runtime.
+/// What that driver does not do is an error here (or an unknown helper when clang builds it), never left out.
+pub fn program_wasm_c(prog: &Program, api: &Api, source: Option<(&str, &str)>, output_cap: u32) -> Result<String, String> {
+    let g = generate_with(prog, api, source, "static ", false);
+    if let Some(n) = g.notes.first() { return Err(n.clone()); }
+    let [main] = &api.eps[..] else { return Err("--wasm builds a program with `@main` and no other entry point".into()) };
+    if main.method != "MAIN" { return Err("--wasm builds a command-line program (`@main`)".into()); }
+    let input_cap = match &main.inputs[..] {
+        [i] if matches!(&i.src, Src::Header(h) if h == ":stdin") => match i.ty {
+            InTy::Str(_, hi, _) if hi >= 0 && hi <= WASM_AREA_MAX => hi,
+            InTy::Str(_, hi, _) => return Err(format!("--wasm: the input's size ({} bytes) must be at most {}", hi, WASM_AREA_MAX)),
+            _ => return Err("--wasm: the input from stdin must be text (`utf8<N>`)".into()),
+        },
+        _ => return Err("--wasm: `@main` takes exactly one input, text `from stdin`".into()),
+    };
+    if !prog.tables.is_empty() { return Err("--wasm does not support tables".into()); }
+    if !prog.colls.is_empty() { return Err("--wasm does not support lists or pools yet".into()); }
+    if g.scratch || prog.request.is_some() { return Err("--wasm does not support struct values or a `request` struct yet".into()); }
+    if prog.total as i64 > WASM_AREA_MAX { return Err(format!("--wasm: the state ({} bytes) must be at most {}", prog.total, WASM_AREA_MAX)); }
+    if output_cap as i64 > WASM_AREA_MAX { return Err(format!("--wasm-output must be at most {}", WASM_AREA_MAX)); }
+    let direct = |s: &str| direct_helpers(s);
+    let mut o = direct(PRELUDE);
+    o += RUNTIME_TYPES;
+    if uses_vectors(&g.src) { o += vectors::VEC_C; }
+    o += "#define MITO(x) mito_##x\n";
+    o += &layout_c(prog, api, &g.zeros, &g.reads, g.scratch);
+    o += &format!("#define MITO_LITS_LEN {}
+static const unsigned char mito_lits[] = {{ {} }};
+", g.lits.len(), if g.lits.is_empty() { "0".to_string() } else { g.lits.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",") });
+    o += &format!("#define MITO_WASM_INPUT {}\n#define MITO_WASM_OUTPUT {}\n#define MITO_WASM_STATE {}\n#define MITO_WASM_PLAIN {}\n#define MITO_WASM_STEPS 100000000\n",
+        input_cap, output_cap.max(1), prog.total.max(1), prog.plain_end);
+    o += WASM;
+    o += &direct(&crate::scalar::replace(&g.src[PRELUDE.len()..]));
+    o += WASM_MAIN;
     Ok(o)
 }
 
@@ -1999,7 +2043,7 @@ fn ctoks(s: &str) -> Vec<String> {
 
 /// An array access a versioned loop may make without its own tests: the array, the index expression, whether it stores,
 /// and how the index relates to the counter (or stepped variable) `v`: v, v + c, v - c, or c - v (c unchanged by the loop).
-struct Site<'p> { arr: &'p Expr, idx: &'p Expr, store: bool, off: Off<'p> }
+struct Site<'p> { arr: &'p Expr, idx: &'p Expr, store: bool, off: Off<'p>, load: u32 }
 #[derive(Clone, Copy)]
 enum Off<'p> { Zero, Plus(&'p Expr), Minus(&'p Expr), From(&'p Expr) }
 /// The values a versioned loop's variable takes: the range lo..hi, or from its value before the loop up to a limit (inclusive or not), stepping up.
@@ -2182,24 +2226,35 @@ fn index_shape<'p>(idx: &'p Expr, v: u32, assigned: &std::collections::HashSet<u
         _ => None,
     }
 }
+/// How many bytes a call reads, when it is `load_u8x16`, `load_u8x32` or `load_u8x64`.
+fn vec_load_width(res: &CallRes) -> Option<u32> {
+    let CallRes::Builtin(B::Simd(k)) = res else { return None };
+    crate::lang::SIMD[*k as usize].0.strip_prefix("load_u8x")?.parse().ok()
+}
 /// The accesses in a statement (nested ones included) to an array of plain state whose index has a shape `index_shape` knows.
 fn stmt_sites<'p>(st: &'p Stmt, v: u32, assigned: &std::collections::HashSet<u32>, out: &mut Vec<Site<'p>>) {
     fn ex<'p>(e: &'p Expr, v: u32, assigned: &std::collections::HashSet<u32>, out: &mut Vec<Site<'p>>) {
         match e {
             Expr::Index(arr, idx) => {
-                if state_path(arr) { if let Some(off) = index_shape(idx, v, assigned) { out.push(Site { arr, idx, store: false, off }); } }
+                if state_path(arr) { if let Some(off) = index_shape(idx, v, assigned) { out.push(Site { arr, idx, store: false, off, load: 0 }); } }
                 ex(arr, v, assigned, out); ex(idx, v, assigned, out);
             }
             Expr::Field(b, _) | Expr::Un(_, b) => ex(b, v, assigned, out),
             Expr::Bin(_, a, b) => { ex(a, v, assigned, out); ex(b, v, assigned, out); }
-            Expr::Call(_, args, _) => for a in args { ex(a, v, assigned, out); },
+            Expr::Call(_, args, res) => {
+                // `t.load_u8xN(i)` of a local text the loop does not assign: the guard can show every load inside the text
+                if let (Some(load), [t @ Expr::Var(_, VarRes::Local(s)), idx]) = (vec_load_width(res), &args[..]) {
+                    if !assigned.contains(s) { if let Some(off) = index_shape(idx, v, assigned) { out.push(Site { arr: t, idx, store: false, off, load }); } }
+                }
+                for a in args { ex(a, v, assigned, out); }
+            }
             _ => {}
         }
     }
     match st {
         Stmt::Assign(target, rhs) => {
             if let Expr::Index(arr, idx) = target {
-                if state_path(arr) { if let Some(off) = index_shape(idx, v, assigned) { out.push(Site { arr, idx, store: true, off }); } }
+                if state_path(arr) { if let Some(off) = index_shape(idx, v, assigned) { out.push(Site { arr, idx, store: true, off, load: 0 }); } }
                 ex(idx, v, assigned, out);
             } else { ex(target, v, assigned, out); }
             ex(rhs, v, assigned, out);

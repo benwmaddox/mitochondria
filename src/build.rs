@@ -216,6 +216,98 @@ pub fn exe(units: &[String], out: &std::path::Path, tcc: bool, flags: &[&str]) -
     Ok(())
 }
 
+/// Build the unit of `mito build --wasm` into the module `out`: clang's wasm32 target and its linker (wasm-ld), SIMD and bulk
+/// memory on, no libraries, a fixed memory. `flags` take the place of the default `-O3`. The memory's size in 64 KiB pages.
+pub fn wasm(unit: &str, out: &std::path::Path, flags: &[&str]) -> Result<u64, String> {
+    let clang = clang().ok_or("clang not found (install LLVM or set MITO_CLANG); --wasm needs clang with its wasm32 target")?;
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let c = std::env::temp_dir().join(format!("mito-wasm-{}-{}.c", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    std::fs::write(&c, unit).map_err(|e| format!("{}: {}", c.display(), e))?;
+    let link = |extra: &[String]| {
+        let mut cmd = std::process::Command::new(&clang);
+        cmd.args(["--target=wasm32", "-nostdlib", "-msimd128", "-mbulk-memory", "-fno-strict-aliasing", "-fno-math-errno", "-w", "-Werror=implicit-function-declaration"])
+            .args(if flags.is_empty() { &["-O3"][..] } else { flags })
+            // the stack first, so running past it traps instead of writing over the data
+            .args(["-Wl,--no-entry", "-Wl,--strip-all", "-Wl,--stack-first", "-Wl,-z,stack-size=65536"])
+            .args(extra).arg("-o").arg(out).arg(&c);
+        let r = cmd.output().map_err(|e| e.to_string())?;
+        if !r.status.success() {
+            return Err(format!("clang (wasm32) failed; a `h_...` named below is a part of the runtime that --wasm does not have yet:
+{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr)));
+        }
+        let module = std::fs::read(out).map_err(|e| format!("{}: {}", out.display(), e))?;
+        wasm_pages(&module).ok_or_else(|| format!("{}: no memory section in the module built", out.display()))
+    };
+    // twice: once to learn the memory the program needs, then with that as its maximum too, so it never grows (every wasm-ld has
+    // `--max-memory`; `--no-growable-memory` is newer than some)
+    let built = link(&[]).and_then(|pages| link(&[format!("-Wl,--initial-memory={}", pages * 65536), format!("-Wl,--max-memory={}", pages * 65536)]));
+    let _ = std::fs::remove_file(&c);
+    built
+}
+
+/// The initial size, in pages, of a module's memory (its section 5).
+fn wasm_pages(m: &[u8]) -> Option<u64> {
+    fn leb(m: &[u8], at: &mut usize) -> Option<u64> {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let b = *m.get(*at)?;
+            *at += 1;
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 { return Some(v); }
+            shift += 7;
+            if shift > 63 { return None; }
+        }
+    }
+    let mut at = 8; // past the magic number and the version
+    while at < m.len() {
+        let id = m[at];
+        at += 1;
+        let n = leb(m, &mut at)? as usize;
+        if id == 5 {
+            let mut p = at;
+            let (_count, _limits) = (leb(m, &mut p)?, leb(m, &mut p)?);
+            return leb(m, &mut p);
+        }
+        at += n;
+    }
+    None
+}
+
+#[cfg(test)]
+mod wasm_tests {
+    fn unit(source: &str) -> Result<String, String> {
+        let (state, code) = crate::source::load(source).unwrap_or_else(|e| panic!("{:?}", e));
+        let prog = crate::layout::Program::parse(&state).unwrap_or_else(|e| panic!("{:?}", e));
+        let api = crate::cgen::check(&prog, &code).unwrap_or_else(|e| panic!("{:?}", e));
+        crate::cgen::program_wasm_c(&prog, &api, None, 16)
+    }
+
+    /// The UTF-8 validator example builds as a module with no imports (section 2) and a fixed memory; a program that needs a part of
+    /// the runtime the Wasm driver does not have is refused, by name.
+    #[test]
+    fn wasm_builds_without_imports_and_refuses_what_it_lacks() {
+        if super::clang().is_none() { return; }
+        let out = std::env::temp_dir().join(format!("mito-wasm-test-{}.wasm", std::process::id()));
+        let pages = super::wasm(&unit(include_str!("../examples/wasm/validate_utf8.mito")).unwrap(), &out, &[]).unwrap();
+        assert!(pages > 0 && pages <= 256, "{} pages", pages);
+        let module = std::fs::read(&out).unwrap();
+        let (mut at, mut sections) = (8, Vec::new());
+        while at < module.len() {
+            sections.push(module[at]);
+            let (mut n, mut shift) = (0usize, 0);
+            loop { at += 1; n |= usize::from(module[at] & 0x7f) << shift; shift += 7; if module[at] < 0x80 { break; } }
+            at += 1 + n;
+        }
+        assert!(!sections.contains(&2), "the module has imports");
+        let lacking = "platform cli;\nstruct V { n: i64; }\nstate v: V;\n@main\nfn main(body: utf8<0..100> from stdin) -> Response<text> { return ok(str(len(body))); }\n";
+        let e = super::wasm(&unit(lacking).unwrap(), &out, &[]).unwrap_err();
+        assert!(e.contains("h_builtin"), "{}", e);
+        let no_input = "platform cli;\nstruct V { n: i64; }\nstate v: V;\n@main\nfn main() -> Response<text> { return ok(\"x\"); }\n";
+        assert!(unit(no_input).unwrap_err().contains("from stdin"));
+        let _ = std::fs::remove_file(&out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The bundled SQLite builds with both compilers and works from its fixed memory pool: a file database in WAL mode, a row in and out.

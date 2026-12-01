@@ -313,8 +313,8 @@ state app: A;
         assert!(!uses_vectors(&gen("return ok({ v: app.n });")));
     }
 
-    /// Loop versioning takes the end tests off a vector load only where one test before the loop can show every load inside the text:
-    /// the index is the loop's counter or a variable it steps (plus or minus what it does not change) and the text does not change.
+    /// A loop body takes the end tests off a vector load only in the copy that a test at the top of the round picks when every such load
+    /// is inside the text: the index is a variable the round has not assigned yet, plus or minus a constant, and the text does not change.
     #[test]
     fn a_versioned_loop_loads_from_a_text_without_end_tests() {
         let gen = |body: &str| {
@@ -334,18 +334,25 @@ state app: A;
             "var m = 0; foreach k in from..to { m += x.load_u8x16(k).mask(); }",
             "var m = 0; foreach k in from..to { m += x.load_u8x32(k + 16).mask() + x.load_u8x16(k - 1).mask(); }",
             "var m = 0; var i = from; foreach k in from..to { m += x.load_u8x64(i).mask(); i += 64; }",
+            "var m = 0; var i = from; foreach k in from..to { m += x.load_u8x16(i).mask(); i += m; }",
         ] {
             let c = gen(body);
             assert!(c.contains("VLD16U(") || c.contains("VLD32U(") || c.contains("VLD64U("), "{}: {}", body, c);
             assert!(c.contains("VLD16(") || c.contains("VLD32(") || c.contains("VLD64("), "the tested copy stays: {}", body);
         }
+        // a loop inside another tests once before it starts, an outermost one round by round
+        let c = gen("var m = 0; var i = from; foreach k in from..to { var j = i; foreach n in 0..3 { m += x.load_u8x16(j).mask(); j += 16; } m += x.load_u8x16(i).mask(); i += 64; }");
+        assert!(c.contains("int fast") && c.contains("VLD16U("), "{}", c);
+        let c = gen("var m = 0; foreach k in from..to { m += x.load_u8x16(k).mask(); }");
+        assert!(!c.contains("int fast") && c.contains(".present && "), "{}", c);
         for body in [
             "var m = x.load_u8x16(from).mask();",
             "var m = 0; foreach k in from..to { m += x.load_u8x16(k * 16).mask(); }",
             "var m = 0; var s: text<200> = x; foreach k in from..to { m += s.load_u8x16(k).mask(); s = y; }",
             "var m = 0; var s: text<200> = x; foreach k in from..to { m += s.load_u8x16(k).mask(); }",
-            "var m = 0; var i = from; foreach k in from..to { m += x.load_u8x16(i).mask(); i += m; }",
-            "var m = 0; foreach k in from..to { var j = k; m += x.load_u8x16(j).mask(); }",
+            "var m = 0; var i = from; foreach k in from..to { i += 16; m += x.load_u8x16(i).mask(); }",
+            "var m = 0; foreach k in from..to { var j = k * 2; m += x.load_u8x16(j).mask(); }",
+            "var m = 0; foreach k in from..to { m += x.load_u8x16(k + to).mask(); }",
         ] {
             let c = gen(body);
             assert!(!c.contains("VLD16U("), "{}: {}", body, c);

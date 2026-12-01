@@ -39,6 +39,29 @@ fn counted(t: utf8<0..200>, from: i64 in -100..300, count: i64 in 0..100) -> Res
     foreach k in from..end - 1 { slow += block(t, k); }
     return ok({ fast: fast, slow: slow });
 }
+// a loop inside another: the outer tests round by round, the inner once before it starts
+@post("/nested")
+fn nested(t: utf8<0..200>, from: i64 in -100..300, rounds: i64 in 0..6) -> Response<{ fast: i64, slow: i64 }> {
+    var i = from;
+    var fast = 0;
+    foreach k in 1..rounds {
+        var j = i;
+        foreach n in 0..3 {
+            fast += (t.load_u8x16(j) == 34).mask().popcount() + (t.load_u8x16(j - 3) == 34).mask().popcount();
+            j += 16;
+        }
+        fast += (t.load_u8x16(i - 16) == 34).mask().popcount();
+        i += 64;
+    }
+    var slow = 0;
+    var p = from;
+    foreach k in 1..rounds {
+        foreach n in 0..3 { slow += block(t, p + n * 16) + block(t, p + n * 16 - 3); }
+        slow += block(t, p - 16);
+        p += 64;
+    }
+    return ok({ fast: fast, slow: slow });
+}
 --- requests
 POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "rounds": 0}
 POST /stepped {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -20, "rounds": 3}
@@ -71,3 +94,24 @@ POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de
 POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 30, "count": 52}
 POST /counted {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 30, "count": 90}
 POST /stepped {"t": "", "from": 0, "rounds": 5}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -70, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -70, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -70, "rounds": 4}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -3, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -3, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": -3, "rounds": 4}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 0, "rounds": 4}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 16, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 16, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 16, "rounds": 4}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 19, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 19, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 19, "rounds": 4}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 90, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 90, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 90, "rounds": 4}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 250, "rounds": 0}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 250, "rounds": 2}
+POST /nested {"t": "a\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vwa\"bc\"def\"ghij\"klmnop\"qrstuvwxy\"z012\"3456789\"abc\"de\"fghij\"klm\"nopqrstu\"vw", "from": 250, "rounds": 4}

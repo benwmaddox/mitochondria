@@ -29,5 +29,26 @@ POST /counted -> 200 {"fast":101,"slow":101}
 POST /counted -> 200 {"fast":101,"slow":101}
 POST /counted -> 200 {"fast":101,"slow":101}
 POST /stepped -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":21,"slow":21}
+POST /nested -> 200 {"fast":59,"slow":59}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":49,"slow":49}
+POST /nested -> 200 {"fast":59,"slow":59}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":49,"slow":49}
+POST /nested -> 200 {"fast":58,"slow":58}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":51,"slow":51}
+POST /nested -> 200 {"fast":55,"slow":55}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":51,"slow":51}
+POST /nested -> 200 {"fast":53,"slow":53}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":22,"slow":22}
+POST /nested -> 200 {"fast":22,"slow":22}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":0,"slow":0}
+POST /nested -> 200 {"fast":0,"slow":0}
 state <plain values> 8
 memory reserved=4096 committed=4096 live=8

@@ -110,7 +110,11 @@ impl<'p> G<'p> {
                         self.line(&format!("N{}({}, {}, {});", mac, r, x, y));
                         self.ranges.insert(r.clone(), (l as i64, h as i64));
                     } else if safe_div {
-                        self.line(&format!("N{}({}, {}, {});", mac, r, x, y));
+                        // both operands proven inside 0..2^32-1: the 32-bit unsigned divide, which is a multiply when the divisor is a
+                        // constant (a 64-bit one is a real divide on 32-bit targets, Wasm among them), with the same result
+                        let small = |i: Option<(i64, i64)>| i.map_or(false, |(l, h)| l >= 0 && h <= u32::MAX as i64);
+                        let w = if small(ix) && small(iy) { "32" } else { "" };
+                        self.line(&format!("N{}{}({}, {}, {});", mac, w, r, x, y));
                         if let (Some((l, h)), "/") = (proven, op) { self.ranges.insert(r.clone(), (l as i64, h as i64)); }
                     } else {
                         self.line(&format!("{}({}, {}, {});", mac, r, x, y));

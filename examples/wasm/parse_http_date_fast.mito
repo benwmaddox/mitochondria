@@ -1,0 +1,186 @@
+// Each line of standard input as an HTTP-date (RFC 9110 5.6.7) turned into Unix seconds, or `invalid`: the same answers as
+// parse_http_date.mito, written for speed (calculated.world's parse_http_date challenge, fastest benchmark):
+//   mito build --wasm examples/wasm/parse_http_date_fast.mito -o parse_http_date_fast.wasm --wasm-output 524288
+// Each layout is checked with two 16-byte loads: one compare against the layout's fixed characters and one range test for its
+// digits, each a lane mask. Weekday and month names are found by a hash of their three bytes, (b0 | b1 << 8 | b2 << 16) * 330 >> 16
+// & 15, which gives each of the 7 weekdays and each of the 12 months its own slot. A line no layout fits (most of them invalid)
+// goes through the pattern walker of parse_http_date.mito, which gives the exact answer for any line.
+platform cli;
+struct Out { text: utf8<524288>; }
+state out: Out;
+
+@main
+fn main(body: utf8<0..65536> from stdin) -> Response<text> {
+    let p = "W, 00-m-11 22:33:44 GMTw, 00 m 1111 22:33:44 GMTw m _0 22:33:44 1111";
+    let names = "MonTueWedThuFriSatSunJanFebMarAprMayJunJulAugSepOctNovDec";
+    let full = "Monday,   Tuesday,  Wednesday,Thursday, Friday,   Saturday, Sunday,   ";
+    // hash slots: a weekday's name, its number as a letter (A for Monday) and its full name's length; a month's name and number (A for January)
+    let wslots = "~~~~~~~~~~~~~~~SunG6~~~~~SatF8~~~~~~~~~~ThuD8TueB7WedC9MonA6~~~~~FriE6~~~~~~~~~~";
+    let mslots = "DecLMarCSepIJunFAprD~~~~FebBMayEOctJJanA~~~~NovK~~~~AugH~~~~JulG";
+    let n = len(body);
+    var a = 0;
+    foreach line in 0..65536 {
+        if a >= n { break; }
+        let v0 = body.load_u8x16(a);
+        let v1 = body.load_u8x16(a + 16);
+        let ww = v0.lane(0) | v0.lane(1) << 8 | v0.lane(2) << 16;
+        let ws = (ww * 330 >> 16 & 15) * 5;
+        let wok = byte_at(wslots, ws) == v0.lane(0) && byte_at(wslots, ws + 1) == v0.lane(1) && byte_at(wslots, ws + 2) == v0.lane(2);
+        let wd = (byte_at(wslots, ws + 3) - 65) & 7;
+        var fit = false;
+        var mo = 0;
+        var day = 0;
+        var yr = 0;
+        var hh = 0;
+        var mi = 0;
+        var ss = 0;
+        var next = a;
+        if ((v0 == u8x16(0, 0, 0, 44, 32, 0, 0, 32, 0, 0, 0, 32, 0, 0, 0, 0)).mask() & 2200 | ((v0 - 48) < 10).mask() & 61536) == 63736 && ((v1 == u8x16(32, 0, 0, 58, 0, 0, 58, 0, 0, 32, 71, 77, 84, 0, 0, 0)).mask() & 7753 | ((v1 - 48) < 10).mask() & 438) == 8191 && (v1.lane(13) == 10 || a + 29 == n) {
+            // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+            let mw = v0.lane(8) | v0.lane(9) << 8 | v0.lane(10) << 16;
+            let ms = (mw * 330 >> 16 & 15) * 4;
+            fit = wok && byte_at(mslots, ms) == v0.lane(8) && byte_at(mslots, ms + 1) == v0.lane(9) && byte_at(mslots, ms + 2) == v0.lane(10);
+            mo = (byte_at(mslots, ms + 3) - 65) & 15;
+            day = v0.lane(5) * 10 + v0.lane(6) - 528;
+            yr = v0.lane(12) * 1000 + v0.lane(13) * 100 + v0.lane(14) * 10 + v0.lane(15) - 53328;
+            hh = v1.lane(1) * 10 + v1.lane(2) - 528;
+            mi = v1.lane(4) * 10 + v1.lane(5) - 528;
+            ss = v1.lane(7) * 10 + v1.lane(8) - 528;
+            next = a + 30;
+        } else if ((v0 == u8x16(0, 0, 0, 32, 0, 0, 0, 32, 0, 0, 32, 0, 0, 58, 0, 0)).mask() & 9352 | ((v0 - 48) < 10).mask() & 55808) == 65160 && ((v1 == u8x16(58, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)).mask() & 9 | ((v1 - 48) < 10).mask() & 246) == 255 && (v1.lane(8) == 10 || a + 24 == n) && (v0.lane(8) == 32 || v0.lane(8) - 48 < 10) {
+            // asctime: Sun Nov  6 08:49:37 1994 (the day's first digit may be a space)
+            let mw = v0.lane(4) | v0.lane(5) << 8 | v0.lane(6) << 16;
+            let ms = (mw * 330 >> 16 & 15) * 4;
+            fit = wok && byte_at(mslots, ms) == v0.lane(4) && byte_at(mslots, ms + 1) == v0.lane(5) && byte_at(mslots, ms + 2) == v0.lane(6);
+            mo = (byte_at(mslots, ms + 3) - 65) & 15;
+            day = (v0.lane(8) & 15) * 10 + v0.lane(9) - 48;
+            hh = v0.lane(11) * 10 + v0.lane(12) - 528;
+            mi = v0.lane(14) * 10 + v0.lane(15) - 528;
+            ss = v1.lane(1) * 10 + v1.lane(2) - 528;
+            yr = v1.lane(4) * 1000 + v1.lane(5) * 100 + v1.lane(6) * 10 + v1.lane(7) - 53328;
+            next = a + 25;
+        } else if wok {
+            // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT; the full weekday name, then 24 bytes from its comma
+            let b = a + (byte_at(wslots, ws + 4) - 48);
+            var named = true;
+            foreach r in 3..b - a - 1 {
+                if byte_at(body, a + r) != byte_at(full, wd * 10 + r) { named = false; }
+            }
+            let u0 = body.load_u8x16(b);
+            let u1 = body.load_u8x16(b + 16);
+            if named && ((u0 == u8x16(44, 32, 0, 0, 45, 0, 0, 0, 45, 0, 0, 32, 0, 0, 58, 0)).mask() & 18707 | ((u0 - 48) < 10).mask() & 46604) == 65311 && ((u1 == u8x16(0, 58, 0, 0, 32, 71, 77, 84, 0, 0, 0, 0, 0, 0, 0, 0)).mask() & 242 | ((u1 - 48) < 10).mask() & 13) == 255 && (u1.lane(8) == 10 || b + 24 == n) {
+                let mw = u0.lane(5) | u0.lane(6) << 8 | u0.lane(7) << 16;
+                let ms = (mw * 330 >> 16 & 15) * 4;
+                fit = byte_at(mslots, ms) == u0.lane(5) && byte_at(mslots, ms + 1) == u0.lane(6) && byte_at(mslots, ms + 2) == u0.lane(7);
+                mo = (byte_at(mslots, ms + 3) - 65) & 15;
+                day = u0.lane(2) * 10 + u0.lane(3) - 528;
+                // two-digit years are 1970 to 2069 (RFC 6265's fixed pivot)
+                yr = u0.lane(9) * 10 + u0.lane(10) - 528 + 1900;
+                if yr < 1970 { yr += 100; }
+                hh = u0.lane(12) * 10 + u0.lane(13) - 528;
+                mi = u0.lane(15) * 10 + u1.lane(0) - 528;
+                ss = u1.lane(2) * 10 + u1.lane(3) - 528;
+                next = b + 25;
+            }
+        }
+        if fit {
+            // days in the month (mo 0 is January): 31 or 30, alternating from January and again from August; February 29 in a
+            // year that divides by 4, or by 16 when it is a century
+            let mn = mo + 1;
+            var dim = 30 + ((mn ^ mn >> 3) & 1);
+            if mo == 1 {
+                dim = 28;
+                var lm = 3;
+                if yr % 100 == 0 { lm = 15; }
+                if yr & lm == 0 { dim = 29; }
+            }
+            // days counted from March (days_from_civil), the year moved on by 400 so every count is positive; day 865566 is
+            // 1970-01-01 and day 0 was a Tuesday (1, counting Monday as 0)
+            var y = yr + 400;
+            var m = mo - 2;
+            if mo < 2 { y = yr + 399; m = mo + 10; }
+            let t = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day;
+            if day >= 1 && day <= dim && hh < 24 && mi < 60 && ss < 60 && (t + 1) % 7 == wd {
+                out.text += (t - 865566) * 86400 + hh * 3600 + mi * 60 + ss;
+                out.text += "\n";
+                a = next & 131071;
+                continue;
+            }
+        }
+        // any other line: the pattern walker (as in parse_http_date.mito)
+        var e = n;
+        foreach j in a..n {
+            if byte_at(body, j) == 10 { e = j; break; }
+        }
+        let ln = (e - a) & 131071;
+        var k0 = 0;
+        var pe = 22;
+        if ln == 29 { k0 = 23; pe = 47; }
+        if ln == 24 { k0 = 48; pe = 67; }
+        var f0 = 0;
+        var f1 = 0;
+        var f2 = 0;
+        var f3 = 0;
+        var f4 = 0;
+        var pwd = 99;
+        var pmo = 99;
+        var i = a;
+        foreach k in k0..pe {
+            let c = byte_at(p, k) & 255;
+            let d = (byte_at(body, i) - 48) & 255;
+            if c >= 48 && c < 58 || c == 95 {
+                if d > 9 && (c != 95 || d != 240) { i = 131071; break; }
+                let v = d & 15;
+                if c == 48 || c == 95 { f0 = (f0 * 10 + v) & 127; }
+                if c == 49 { f1 = (f1 * 10 + v) & 16383; }
+                if c == 50 { f2 = (f2 * 10 + v) & 127; }
+                if c == 51 { f3 = (f3 * 10 + v) & 127; }
+                if c == 52 { f4 = (f4 * 10 + v) & 127; }
+                i = (i + 1) & 131071;
+            } else if c == 119 || c == 87 || c == 109 {
+                var found = 99;
+                foreach q in 0..18 {
+                    if byte_at(body, i) == byte_at(names, q * 3) && byte_at(body, i + 1) == byte_at(names, q * 3 + 1) && byte_at(body, i + 2) == byte_at(names, q * 3 + 2) { found = q & 31; }
+                }
+                i = (i + 3) & 131071;
+                if c == 109 { pmo = found; } else { pwd = found; }
+                if c == 87 {
+                    let g = found * 10 + 3;
+                    foreach r in g..90 {
+                        if byte_at(full, r) == 44 { break; }
+                        if byte_at(body, i) != byte_at(full, r) { i = 131071; break; }
+                        i = (i + 1) & 131071;
+                    }
+                }
+            } else {
+                if byte_at(body, i) != c { i = 131071; break; }
+                i = (i + 1) & 131071;
+            }
+        }
+        var pyr = f1;
+        if ln > 29 {
+            pyr = f1 + 1900;
+            if f1 < 70 { pyr = f1 + 2000; }
+        }
+        let pmn = (pmo - 6) & 15;
+        var pdim = 30 + ((pmn ^ pmn >> 3) & 1);
+        if pmo == 8 {
+            pdim = 28;
+            var plm = 3;
+            if pyr % 100 == 0 { plm = 15; }
+            if pyr & plm == 0 { pdim = 29; }
+        }
+        var py = pyr + 400;
+        var pm = pmo - 9;
+        if pmo < 9 { py = pyr + 399; pm = pmo + 3; }
+        let pt = py * 365 + py / 4 - py / 100 + py / 400 + (153 * pm + 2) / 5 + f0;
+        if i == e && pmo > 6 && pmo < 19 && f0 >= 1 && f0 <= pdim && f2 < 24 && f3 < 60 && f4 < 60 && (pt + 1) % 7 == pwd {
+            out.text += (pt - 865566) * 86400 + f2 * 3600 + f3 * 60 + f4;
+            out.text += "\n";
+        } else {
+            out.text += "invalid\n";
+        }
+        a = (e + 1) & 131071;
+    }
+    return ok(out.text);
+}

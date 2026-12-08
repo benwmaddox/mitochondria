@@ -1,0 +1,111 @@
+// Each line of standard input as an HTTP-date (RFC 9110 5.6.7) turned into Unix seconds, or `invalid`: one answer line per input line.
+// Written small, for calculated.world's parse_http_date challenge (smallest gzipped module):
+//   mito build --wasm examples/wasm/parse_http_date.mito -o parse_http_date.wasm --wasm-output 524288 --cflag -O2 --cflag -DMITO_WASM_SMALL
+//   wasm-opt parse_http_date.wasm --enable-simd --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int
+//            --enable-mutable-globals -O3 --converge -o parse_http_date.wasm     (binaryen; optional, about 60 bytes smaller gzipped)
+// The three layouts are patterns walked by one loop, so each test is written once (a function would be copied at every call).
+// Values are kept in ranges the compiler can see (`& mask`, counted `foreach` loops), so it proves the arithmetic cannot overflow
+// and leaves out those tests.
+platform cli;
+struct Out { text: utf8<524288>; }
+state out: Out;
+
+@main
+fn main(body: utf8<0..65536> from stdin) -> Response<text> {
+    // the layouts, chosen by line length: a digit is a field (0 day, 1 year, 2 hour, 3 minute, 4 second), w a weekday, W a full
+    // weekday, m a month, _ a space or a digit (asctime's day). RFC 850 (30 to 33 bytes) is characters 0 to 22, IMF-fixdate
+    // (29) 23 to 47, asctime (24) 48 to 67
+    let p = "W, 00-m-11 22:33:44 GMTw, 00 m 1111 22:33:44 GMTw m _0 22:33:44 1111";
+    let names = "MonTueWedThuFriSatSunJanFebMarAprMayJunJulAugSepOctNovDec";
+    let full = "Monday,   Tuesday,  Wednesday,Thursday, Friday,   Saturday, Sunday,   ";
+    var a = 0;
+    foreach line in 0..65536 {
+        if a >= len(body) { break; }
+        // the line is bytes a to e (its line feed, or the end)
+        var e = len(body);
+        foreach j in a..len(body) {
+            if byte_at(body, j) == 10 { e = j; break; }
+        }
+        let n = (e - a) & 131071;
+        var k0 = 0;
+        var pe = 22;
+        if n == 29 { k0 = 23; pe = 47; }
+        if n == 24 { k0 = 48; pe = 67; }
+        var f0 = 0;
+        var f1 = 0;
+        var f2 = 0;
+        var f3 = 0;
+        var f4 = 0;
+        var wd = 99;
+        var mo = 99;
+        // i walks the line; a mismatch sets it to a place no line ends at
+        var i = a;
+        foreach k in k0..pe {
+            let c = byte_at(p, k) & 255;
+            let d = (byte_at(body, i) - 48) & 255;
+            if c >= 48 && c < 58 || c == 95 {
+                // a digit; a space where _ allows one counts as 0 (240 & 15)
+                if d > 9 && (c != 95 || d != 240) { i = 131071; break; }
+                let v = d & 15;
+                if c == 48 || c == 95 { f0 = (f0 * 10 + v) & 127; }
+                if c == 49 { f1 = (f1 * 10 + v) & 16383; }
+                if c == 50 { f2 = (f2 * 10 + v) & 127; }
+                if c == 51 { f3 = (f3 * 10 + v) & 127; }
+                if c == 52 { f4 = (f4 * 10 + v) & 127; }
+                i = (i + 1) & 131071;
+            } else if c == 119 || c == 87 || c == 109 {
+                // a three-letter name: weekdays are 0 to 6 of `names`, months 7 to 18 (a month where a weekday belongs gives a
+                // weekday of 7 or more, which no date has; a weekday where a month belongs is refused below)
+                var found = 99;
+                foreach q in 0..18 {
+                    if byte_at(body, i) == byte_at(names, q * 3) && byte_at(body, i + 1) == byte_at(names, q * 3 + 1) && byte_at(body, i + 2) == byte_at(names, q * 3 + 2) { found = q & 31; }
+                }
+                i = (i + 3) & 131071;
+                if c == 109 { mo = found; } else { wd = found; }
+                if c == 87 {
+                    // the rest of the full weekday name, up to its comma (`full` has one name every 10 bytes)
+                    let g = found * 10 + 3;
+                    foreach r in g..90 {
+                        if byte_at(full, r) == 44 { break; }
+                        if byte_at(body, i) != byte_at(full, r) { i = 131071; break; }
+                        i = (i + 1) & 131071;
+                    }
+                }
+            } else {
+                if byte_at(body, i) != c { i = 131071; break; }
+                i = (i + 1) & 131071;
+            }
+        }
+        // the year: RFC 850's two digits are 1970 to 2069 (RFC 6265's fixed pivot)
+        var yr = f1;
+        if n > 29 {
+            yr = f1 + 1900;
+            if f1 < 70 { yr = f1 + 2000; }
+        }
+        // days in the month (mo is 7 for January): 31 or 30, alternating from January and again from August; February 29 in a
+        // year that divides by 4, or by 16 when it is a century (divides by 100)
+        let mn = (mo - 6) & 15;
+        var dim = 30 + ((mn ^ mn >> 3) & 1);
+        if mo == 8 {
+            dim = 28;
+            var lm = 3;
+            if yr % 100 == 0 { lm = 15; }
+            if yr & lm == 0 { dim = 29; }
+        }
+        // days counted from March (days_from_civil) with the year moved on by 400 so every count is positive; day 865566 of
+        // that count is 1970-01-01, and day 0 was a Tuesday (1, counting Monday as 0)
+        var y = yr + 400;
+        var m = mo - 9;
+        if mo < 9 { y = yr + 399; m = mo + 3; }
+        let t = y * 365 + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + f0;
+        let days = t - 865566;
+        if i == e && mo > 6 && mo < 19 && f0 >= 1 && f0 <= dim && f2 < 24 && f3 < 60 && f4 < 60 && (t + 1) % 7 == wd {
+            out.text += days * 86400 + f2 * 3600 + f3 * 60 + f4;
+            out.text += "\n";
+        } else {
+            out.text += "invalid\n";
+        }
+        a = (e + 1) & 131071;
+    }
+    return ok(out.text);
+}

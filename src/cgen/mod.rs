@@ -314,6 +314,13 @@ static i64 mito_lgamma_s(double x) { int s; mito_lgamma_r(x, &s); return s; }
 #define NMUL(r, x, y) i64 r = (x) * (y)
 #define NDIV(r, x, y) i64 r = (x) / (y)
 #define NMOD(r, x, y) i64 r = (x) % (y)
+#if defined(__OPTIMIZE_SIZE__) || defined(MITO_WASM_SMALL)
+#define NDIV32(r, x, y) NDIV(r, x, y)
+#define NMOD32(r, x, y) NMOD(r, x, y)
+#else
+#define NDIV32(r, x, y) i64 r = (i64)((u32)(x) / (u32)(y))
+#define NMOD32(r, x, y) i64 r = (i64)((u32)(x) % (u32)(y))
+#endif
 #define BP_(off) ((const u8 *)(b + (off))) /* a text in state, for an in-line compare */
 #define TP_(off) ((const u8 *)(tx_ + (off))) /* a literal in the text area */
 #define BEQ_(p, q, n) (MEMCMP_((p), (q), (n)) == 0)
@@ -1076,12 +1083,36 @@ static const unsigned char mito_lits[] = {{ {} }};
 ", g.lits.len(), if g.lits.is_empty() { "0".to_string() } else { g.lits.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",") });
     o += &format!("#define MITO_WASM_INPUT {}\n#define MITO_WASM_OUTPUT {}\n#define MITO_WASM_STATE {}\n#define MITO_WASM_PLAIN {}\n#define MITO_WASM_STEPS 100000000\n",
         input_cap, output_cap.max(1), prog.total.max(1), prog.plain_end);
+    o += &wasm_zero_ranges(prog);
     o += WASM;
     let (held, code) = hold_constants(&direct(&crate::scalar::replace(&g.src[PRELUDE.len()..])));
     o += &held;
     o += &code;
     o += WASM_MAIN;
     Ok(o)
+}
+
+/// For `--wasm`: the parts of the plain state each run zeroes (`mito_wasm_zero`, start and length pairs). A text field's bytes past
+/// its length are never read (only written, from the length on), so a large text field costs a run its 4-byte length, not its
+/// capacity: an answer built in a 512 KiB field would otherwise zero 512 KiB on every call. Small fields stay in the ranges around them.
+fn wasm_zero_ranges(prog: &Program) -> String {
+    fn walk(prog: &Program, ty: &Ty, at: usize, skip: &mut Vec<(usize, usize)>) {
+        match ty {
+            Ty::Str(m) if *m >= 64 => skip.push((at + 4, at + 4 + *m)),
+            Ty::Struct(s) => { let sd = &prog.structs[*s]; for (f, o) in sd.fields.iter().zip(sd.offs.iter()) { walk(prog, &f.1, at + o, skip); } }
+            Ty::Arr(e, n) => { let size = prog.plain_size(e).0; if matches!(&**e, Ty::Str(_) | Ty::Struct(_)) { for k in 0..*n { walk(prog, e, at + k * size, skip); } } }
+            _ => {}
+        }
+    }
+    let mut skip = Vec::new();
+    for g in &prog.globals { if g.coll.is_none() { walk(prog, &g.ty, g.off, &mut skip); } }
+    skip.sort();
+    let (mut ranges, mut at) = (Vec::new(), 0usize);
+    for (s, e) in skip { if s > at { ranges.push((at, s - at)); } at = at.max(e); }
+    if prog.plain_end > at { ranges.push((at, prog.plain_end - at)); }
+    if ranges.is_empty() { ranges.push((0, 0)); }
+    format!("#define MITO_WASM_ZEROS {}\nstatic const u32 mito_wasm_zero[] = {{ {} }};\n", ranges.len(),
+        ranges.iter().map(|(s, n)| format!("{}, {}", s, n)).collect::<Vec<_>>().join(", "))
 }
 
 /// For `--wasm`: each constant byte vector in the code (`VSPLAT16(15LL)`, `VTAB16(..)` of literals) read from a variable instead.
@@ -1965,7 +1996,7 @@ pub fn check_profile_in(body: &str, params: &[String]) -> Result<(), String> {
     // the statement-line markers are the only preprocessor lines allowed: `#undef AT_` and `#define AT_ <number>`
     let body: String = body.lines().filter(|l| { let l = l.trim(); l == "#undef AT_" || l.strip_prefix("#define AT_ ").map_or(false, |n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) } == false).map(|l| format!("{}\n", l)).collect();
     let t = ctoks(&body);
-    const CALLS: &[&str] = &["if", "BP_", "TP_", "BEQ_", "BCMP_", "for", "CALL", "CALL_OR_DEAD", "TAIL", "FAIL", "ROUND_", "TEST_FAIL_", "ADD", "SUB", "MUL", "DIV", "MOD", "NEG", "UNLIKELY", "BITS_F64", "NADD", "NSUB", "NMUL", "NDIV", "NMOD", "BAND8", "BAND16", "BAND32", "BOR8", "BOR16", "BOR32", "BXOR8", "BXOR16", "BXOR32", "BAND", "BOR", "BXOR", "SHL", "SHR", "SHRL", "NSHRL", "NSHL", "NSHR", "TX_", "TXP_", "STP_", "BSTARTS_", "BENDS_", "BFIND_", "BRFIND_", "SQRT_", "SIN_", "COS_", "TAN_", "ASIN_", "ACOS_", "ATAN_", "SINH_", "COSH_", "TANH_", "LN_", "LOG2_", "LOG10_", "CEIL_", "ROUNDF_", "TRUNC_", "CBRT_", "HYPOT_", "FMOD_", "ATAN2_", "POW_", "EXP_", "FLOOR_", "FABS_", "ABS_", "SAVE_", "COMMIT_", "RANGE_", "ST1_", "ST2_", "ST4_", "ST8_", "MOVE_", "COPY_", "ZERO_", "SCRMOVE", "SCRZERO", "LD_I64", "LD_U64", "LD_I32", "LD_U32", "LD_I16", "LD_U16", "LD_I8", "LD_U8"];
+    const CALLS: &[&str] = &["if", "BP_", "TP_", "BEQ_", "BCMP_", "for", "CALL", "CALL_OR_DEAD", "TAIL", "FAIL", "ROUND_", "TEST_FAIL_", "ADD", "SUB", "MUL", "DIV", "MOD", "NEG", "UNLIKELY", "BITS_F64", "NADD", "NSUB", "NMUL", "NDIV", "NMOD", "NDIV32", "NMOD32", "BAND8", "BAND16", "BAND32", "BOR8", "BOR16", "BOR32", "BXOR8", "BXOR16", "BXOR32", "BAND", "BOR", "BXOR", "SHL", "SHR", "SHRL", "NSHRL", "NSHL", "NSHR", "TX_", "TXP_", "STP_", "BSTARTS_", "BENDS_", "BFIND_", "BRFIND_", "SQRT_", "SIN_", "COS_", "TAN_", "ASIN_", "ACOS_", "ATAN_", "SINH_", "COSH_", "TANH_", "LN_", "LOG2_", "LOG10_", "CEIL_", "ROUNDF_", "TRUNC_", "CBRT_", "HYPOT_", "FMOD_", "ATAN2_", "POW_", "EXP_", "FLOOR_", "FABS_", "ABS_", "SAVE_", "COMMIT_", "RANGE_", "ST1_", "ST2_", "ST4_", "ST8_", "MOVE_", "COPY_", "ZERO_", "SCRMOVE", "SCRZERO", "LD_I64", "LD_U64", "LD_I32", "LD_U32", "LD_I16", "LD_U16", "LD_I8", "LD_U8"];
     const MORE_CALLS: [&str; 2] = ["LD_F32", "LD_F64"];
     const FORBIDDEN: [&str; 24] = ["while", "do", "switch", "static", "extern", "register", "volatile", "asm", "__asm", "__asm__", "sizeof", "union", "struct", "typedef", "enum",
         "malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "alloca", "setjmp"];
@@ -1996,7 +2027,7 @@ pub fn check_profile_in(body: &str, params: &[String]) -> Result<(), String> {
                 j += 1;
             }
         }
-        if ["ADD", "SUB", "MUL", "DIV", "MOD", "NEG", "NADD", "NSUB", "NMUL", "NDIV", "NMOD", "BAND8", "BAND16", "BAND32", "BOR8", "BOR16", "BOR32", "BXOR8", "BXOR16", "BXOR32", "BAND", "BOR", "BXOR", "SHL", "SHR", "SHRL", "NSHRL", "NSHL", "NSHR", "ABS_"].contains(&tok) && next == "(" { if let Some(r) = t.get(i + 2) { declared.push(r); } }
+        if ["ADD", "SUB", "MUL", "DIV", "MOD", "NEG", "NADD", "NSUB", "NMUL", "NDIV", "NMOD", "NDIV32", "NMOD32", "BAND8", "BAND16", "BAND32", "BOR8", "BOR16", "BOR32", "BXOR8", "BXOR16", "BXOR32", "BAND", "BOR", "BXOR", "SHL", "SHR", "SHRL", "NSHRL", "NSHL", "NSHR", "ABS_"].contains(&tok) && next == "(" { if let Some(r) = t.get(i + 2) { declared.push(r); } }
         if is_id(tok) && next == "(" {
             let member = prev == "->";
             if member {

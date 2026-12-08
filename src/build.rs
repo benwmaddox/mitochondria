@@ -223,6 +223,8 @@ pub fn wasm(unit: &str, out: &std::path::Path, flags: &[&str]) -> Result<u64, St
     static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let c = std::env::temp_dir().join(format!("mito-wasm-{}-{}.c", std::process::id(), SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     std::fs::write(&c, unit).map_err(|e| format!("{}: {}", c.display(), e))?;
+    // MITO_WASM_C=file keeps a copy of the C unit, to read what a program compiles to
+    if let Ok(k) = std::env::var("MITO_WASM_C") { let _ = std::fs::write(k, unit); }
     let link = |extra: &[String]| {
         let mut cmd = std::process::Command::new(&clang);
         cmd.args(["--target=wasm32", "-nostdlib", "-msimd128", "-mbulk-memory", "-fno-strict-aliasing", "-fno-math-errno", "-w", "-Werror=implicit-function-declaration"])
@@ -305,6 +307,44 @@ mod wasm_tests {
         let no_input = "platform cli;\nstruct V { n: i64; }\nstate v: V;\n@main\nfn main() -> Response<text> { return ok(\"x\"); }\n";
         assert!(unit(no_input).unwrap_err().contains("from stdin"));
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// Text built into a state field (`field += n`, numbers written in decimal) links, and so does a checked 64-bit multiply at -Oz
+    /// (clang calls `__multi3` for its overflow test there, which -nostdlib leaves out).
+    #[test]
+    fn wasm_appends_to_text_fields_and_builds_for_size() {
+        if super::clang().is_none() { return; }
+        let out = std::env::temp_dir().join(format!("mito-wasm-test-oz-{}.wasm", std::process::id()));
+        super::wasm(&unit(include_str!("../examples/wasm/parse_http_date.mito")).unwrap(), &out, &[]).unwrap();
+        let mul = "platform cli;\nstruct V { t: utf8<64>; }\nstate v: V;\n@main\nfn main(body: utf8<0..100> from stdin) -> Response<text> { v.t += len(body) * len(body) * 1000000007; v.t += \"\\n\"; return ok(v.t); }\n";
+        super::wasm(&unit(mul).unwrap(), &out, &["-Oz"]).unwrap();
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Integers written into a text field, by the fast writer (the default) and the small one (-Oz, MITO_WASM_SMALL), across
+    /// digit counts, the 32-bit edge and negatives; and a divide whose operands fit 32 bits (NDIV32, NMOD32). Run with node
+    /// when it is there; each value comes from the input's length (1) so the C compiler cannot fold it away.
+    #[test]
+    fn wasm_writes_integers_and_divides() {
+        if super::clang().is_none() { return; }
+        let Ok(_) = std::process::Command::new("node").arg("-v").output() else { return; };
+        let prog = "platform cli;\nstruct V { t: utf8<512>; }\nstate v: V;\n@main\nfn main(body: utf8<0..100> from stdin) -> Response<text> {\n    let n = len(body);\n    v.t += \"\" + n * 0 + \" \" + n * 9 + \" \" + n * 10 + \" \" + n * 99 + \" \" + n * 100 + \" \" + n * 4294967295 + \" \" + n * 4294967296;\n    v.t += \" \" + (0 - n) + \" \" + (n * -9223372036854775807 - n) + \" \" + n * 1234567890123456789 + \" \" + n * -1000000000000;\n    v.t += \" \" + n * 40000000 / 3 + \" \" + n * 40000000 % 7 + \"\\n\";\n    return ok(v.t);\n}\n";
+        let want = "0 9 10 99 100 4294967295 4294967296 -1 -9223372036854775808 1234567890123456789 -1000000000000 13333333 5\n";
+        let (state, code) = crate::source::load(prog).unwrap();
+        let p = crate::layout::Program::parse(&state).unwrap();
+        let api = crate::cgen::check(&p, &code).unwrap();
+        let u = crate::cgen::program_wasm_c(&p, &api, None, 4096).unwrap();
+        assert!(u.contains("NDIV32(") && u.contains("NMOD32("), "the divide by 3 and the remainder by 7 should be 32-bit ones");
+        let dir = std::env::temp_dir().join(format!("mito-wasm-ints-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = "const m=new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))).exports;new Uint8Array(m.memory.buffer,m.input_ptr(),1)[0]=120;const r=m.render(1);process.stdout.write(Buffer.from(m.memory.buffer,Number(r>>32n),Number(r&0xffffffffn)));";
+        for flags in [&[][..], &["-O2", "-DMITO_WASM_SMALL"][..], &["-Oz"][..]] {
+            let out = dir.join(format!("ints{}.wasm", flags.len()));
+            super::wasm(&u, &out, flags).unwrap();
+            let got = std::process::Command::new("node").args(["-e", run]).arg(&out).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&got.stdout), want, "flags {:?}: {}", flags, String::from_utf8_lossy(&got.stderr));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
